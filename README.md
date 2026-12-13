@@ -23,6 +23,12 @@ Two bars are not met, and the reasons are kept on the record:
 - **Decoys (Gate 3).** The busy-clinic volume rule still flags legitimate claims from a busy specialist clinic. The loop proposed retiring it, but two dev-golden fraud cases are caught by that rule alone, so the guardrail blocked the change. Whether to trade those cases for fewer false referrals is a decision for people, not the loop. The evidence and options are in [decision 0001](docs/decisions/0001-busy-clinic-rule.md): both protected cases turn out to be early copied-notes fraud that R-002 caught by coincidence.
 - **Backtest-to-live gap (Gate 2).** Backtest precision differs from the next 14 days of live precision by 11 to 12 points on average. The raw backtest runs high because the golden set is enriched with fraud. A prevalence-adjusted estimate, which uses the random audit sample, runs low early while that sample is small. With about 50 referrals in a 14-day window, sampling noise alone is about ±6 points.
 
+## Live days (13 to 26 December 2026)
+
+For two weeks, 10 new synthetic claims arrive every day at noon, Toronto time: about 3 fraud, 1 decoy and 6 legitimate claims, scored by the live rule pack. A person confirms or clears each flagged claim, plus one unflagged claim from a random audit sample, which is how Vigil finds what it missed. Those outcomes feed the 2 a.m. nightly run, and its proposals wait for the same person. The answer key for a claim appears only after its outcome is recorded (`GET /live`).
+
+The owner's actions are logged and rebuilt on top of the replay after each 3:30 a.m. reset. Changes made with the public demo passcode are undone. A missed noon is caught up on the next check.
+
 ## How it works
 
 ![Vigil architecture: claim events wake a scoring run with read-only memory; a nightly run drafts and backtests changes; only the publish step, after a named analyst decides, writes a new rule pack](docs/diagrams/architecture.svg)

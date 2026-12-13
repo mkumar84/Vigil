@@ -17,7 +17,7 @@ import yaml
 from sqlalchemy import select, insert, update, delete, func, and_, text
 from sqlalchemy.exc import IntegrityError
 
-from . import db
+from . import db, live
 from .db import (claims, documents, events, timers, rule_packs, scores, outcomes, proposals,
                  backtests, audit_receipts, golden_labels, memory_files, daily_metrics, drift_alerts, kv)
 from .features import Context, compute_features
@@ -98,8 +98,10 @@ class Agent:
             n = 0
             for ev in rows:
                 if ev.type == "demo.reset":
-                    # restore the replayed demo (P-008 pending again); explanation checks are kept
+                    # restore the replayed demo (P-008 pending again), then rebuild the owner's
+                    # live days from the owner log; explanation checks are kept
                     self.import_replay()
+                    self.replay_owner_log()
                     n += 1
                     continue
                 try:
@@ -127,7 +129,9 @@ class Agent:
             mem = writable(conn, actor="ledger")
             mem.append("ledger/outcomes.md", f"- day {p.get('day')}: {p['claim_id']} {p['outcome']} ({p.get('source', 'referral')})")
         elif type_ == "nightly.run":
-            self.run_nightly(conn, p.get("day"))
+            self.run_nightly(conn, p.get("day"), log=live.active())
+        elif type_ == "live.batch":
+            self.live_batch(conn)
         elif type_ == "demo.reset":
             pass    # handled outside the event transaction, see process_pending
         elif type_ == "followup.due":
@@ -206,7 +210,9 @@ class Agent:
         pop = [(f, grp(cid)) for cid, (f, d) in latest.items() if d is not None and d > maxday - 30]
         return labelled, dev, pop, maxday
 
-    def run_nightly(self, conn, day: int | None = None) -> list[dict]:
+    def run_nightly(self, conn, day: int | None = None, log: bool = False) -> list[dict]:
+        if log:
+            live.log_owner(conn, {"t": "nightly", "day": day})
         tr = Trace(conn, "nightly")
         pack = self.live_pack(conn)
         with tr.span("gather") as s:
@@ -269,7 +275,7 @@ class Agent:
                     pack_version=pack_version, status=status, proposed_day=day, **extra)
 
     # ------------------------------------------------------------ publish: the only writer of rules
-    def decide(self, proposal_id: str, approve: bool, approver: str, reason: str) -> dict:
+    def decide(self, proposal_id: str, approve: bool, approver: str, reason: str, log: bool = False) -> dict:
         if not approver or not reason:
             raise ValueError("a named approver and a reason are required")
         with self.eng.begin() as conn:
@@ -306,10 +312,13 @@ class Agent:
             conn.execute(insert(audit_receipts).values(action=f"proposal_{result['status']}", actor=approver,
                                                        after={"proposal_id": proposal_id, "reason": reason},
                                                        trace_id=tr.id))
+            if log:
+                live.log_owner(conn, {"t": "decide", "signature": row.signature, "approve": approve,
+                                      "approver": approver, "reason": reason})
             tr.end()
         return result
 
-    def rollback(self, version: int, actor: str, reason: str) -> dict:
+    def rollback(self, version: int, actor: str, reason: str, log: bool = False) -> dict:
         if not actor or not reason:
             raise ValueError("a named actor and a reason are required")
         with self.eng.begin() as conn:
@@ -327,6 +336,8 @@ class Agent:
                                                        before={"version": live.version},
                                                        after={"version": new.version, "copied_from": version,
                                                               "reason": reason}))
+            if log:
+                live.log_owner(conn, {"t": "rollback", "hash": target.hash, "actor": actor, "reason": reason})
         return {"live_version": new.version, "copied_from": version}
 
     # ------------------------------------------------------------ timers
@@ -370,6 +381,12 @@ class Agent:
         for t in due:
             kind = {"nightly": "nightly.run", "demo_reset": "demo.reset"}.get(t.name, "followup.due")
             self.enqueue(kind, t.payload or {}, dedupe_key=f"timer-{t.timer_id}")
+        # live days: one batch per noon since the start date; a missed noon is caught up
+        if live.due_batches():
+            with self.eng.begin() as conn:
+                done = len(live.get(conn, "live_batches", []))
+            if done < live.due_batches():
+                self.enqueue("live.batch", {}, dedupe_key=f"live-batch-{done}-{live.START}")
         return moved
 
     def loop(self, stop: threading.Event, every: float = 2.0):
@@ -384,6 +401,99 @@ class Agent:
             except Exception as e:  # never let the worker die
                 print("worker error", repr(e))
             stop.wait(every)
+
+    # ------------------------------------------------------------ live days
+    def live_batch(self, conn, k: int | None = None, replay: bool = False) -> dict | None:
+        """Score the next batch of ten synthetic claims, as if they arrived today."""
+        batches = live.get(conn, "live_batches", [])
+        if k is None:
+            k = len(batches)
+            if k >= live.due_batches():
+                return None                       # already done (e.g. rebuilt by a reset)
+        if any(b["k"] == k for b in batches):
+            return None
+        b = live.make_batch(k)
+        flagged, unflagged = [], []
+        for c in b["claims"]:
+            res = self.handle_claim(conn, {"claim": c, "documents": b["docs"][c["claim_id"]]})
+            (flagged if res["refer"] else unflagged).append(c["claim_id"])
+        entry = {"k": k, "day": b["day"], "date": live.batch_date(k), "claim_ids": [c["claim_id"] for c in b["claims"]],
+                 "flagged": flagged, "audit": live.audit_pick(k, unflagged)}
+        batches.append(entry)
+        live.put(conn, "live_batches", batches)
+        truth = live.get(conn, "live_truth", {})
+        truth.update({cid: {kk: t[kk] for kk in ("is_fraud", "pattern", "is_decoy", "decoy_kind", "rationale")}
+                      for cid, t in b["truth"].items()})
+        live.put(conn, "live_truth", truth)
+        conn.execute(insert(audit_receipts).values(action="live_batch", actor="agent",
+                                                   after={"batch": k, "claims": len(b["claims"]), "flagged": len(flagged)},
+                                                   day=b["day"]))
+        if not replay:
+            live.log_owner(conn, {"t": "batch", "k": k})
+        return entry
+
+    def record_outcome(self, claim_id: str, outcome: str, actor: str, reason: str, log: bool = False) -> dict:
+        """An investigation outcome for a live claim: what the nightly loop learns from."""
+        if outcome not in ("confirmed", "cleared"):
+            raise ValueError("outcome must be confirmed or cleared")
+        if not actor or not reason:
+            raise ValueError("a named investigator and a reason are required")
+        with self.eng.begin() as conn:
+            batches = live.get(conn, "live_batches", [])
+            b = next((b for b in batches if claim_id in b["claim_ids"]), None)
+            if b is None:
+                raise KeyError(claim_id)
+            day = max(x["day"] for x in batches)
+            source = "audit" if claim_id == b.get("audit") else "referral"
+            self._handle(conn, "outcome.recorded", {"claim_id": claim_id, "outcome": outcome, "day": day, "source": source})
+            conn.execute(insert(audit_receipts).values(action="outcome_recorded", actor=actor,
+                                                       after={"claim_id": claim_id, "outcome": outcome, "reason": reason,
+                                                              "source": source}, day=day))
+            if log:
+                live.log_owner(conn, {"t": "outcome", "claim_id": claim_id, "outcome": outcome,
+                                      "actor": actor, "reason": reason})
+        return {"claim_id": claim_id, "outcome": outcome, "source": source, "day": day}
+
+    def replay_owner_log(self) -> dict:
+        """After a reset, rebuild the owner's live days in the order they happened."""
+        with self.eng.begin() as conn:
+            entries = live.get(conn, "owner_log", [])
+            live.put(conn, "live_batches", [])
+            live.put(conn, "live_truth", {})
+        done, skipped = 0, []
+        for e in entries:
+            try:
+                t = e.get("t")
+                if t == "batch":
+                    with self.eng.begin() as conn:
+                        self.live_batch(conn, k=e["k"], replay=True)
+                elif t == "outcome":
+                    self.record_outcome(e["claim_id"], e["outcome"], e["actor"], e["reason"])
+                elif t == "nightly":
+                    with self.eng.begin() as conn:
+                        self.run_nightly(conn, e.get("day"))
+                elif t == "decide":
+                    with self.eng.begin() as conn:
+                        pid = conn.execute(select(proposals.c.proposal_id).where(and_(
+                            proposals.c.signature == e["signature"], proposals.c.status == "pending"))).scalar()
+                    if pid is None:
+                        skipped.append({**e, "why": "no pending proposal with that signature"})
+                        continue
+                    self.decide(pid, e["approve"], e["approver"], e["reason"])
+                elif t == "rollback":
+                    with self.eng.begin() as conn:
+                        v = conn.execute(select(rule_packs.c.version).where(rule_packs.c.hash == e["hash"])
+                                         .order_by(rule_packs.c.version)).scalar()
+                    if v is None:
+                        skipped.append({**e, "why": "no rule pack with that hash"})
+                        continue
+                    self.rollback(v, e["actor"], e["reason"])
+                done += 1
+            except Exception as ex:   # keep rebuilding; record what could not be replayed
+                skipped.append({**e, "why": repr(ex)[:300]})
+        with self.eng.begin() as conn:
+            live.put(conn, "owner_log_replay", {"at": db.now().isoformat(), "replayed": done, "skipped": skipped})
+        return {"replayed": done, "skipped": len(skipped)}
 
     # ------------------------------------------------------------ seed + replay
     def seed(self, data: Path = DATA, force: bool = False) -> dict:

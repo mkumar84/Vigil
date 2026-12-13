@@ -227,3 +227,68 @@ def test_claims_serve_the_template_unless_turned_on(monkeypatch):
     r = {"score": 0.7, "refer": True, "fired": [{"rule_id": "R-001", "name": "n", "reason": "why", "evidence": []}]}
     out = llm.explain(r)
     assert out["source"] == "template" and out["text"].startswith("Referred for review.")
+
+
+def test_live_batches_are_deterministic_and_mixed():
+    from vigil import live
+    a, b = live.make_batch(3), live.make_batch(3)
+    assert [c["claim_id"] for c in a["claims"]] == [c["claim_id"] for c in b["claims"]]
+    assert len(a["claims"]) == 10 and a["day"] == 93
+    t = a["truth"].values()
+    assert 2 <= sum(x["is_fraud"] for x in t) <= 4 and sum(x["is_decoy"] for x in t) == 1
+
+
+def test_one_batch_per_noon_since_start(monkeypatch):
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from vigil import live
+    monkeypatch.setattr(live, "START", "2026-12-13")
+    tz = ZoneInfo("America/Toronto")
+    assert live.due_batches(datetime(2026, 12, 13, 11, 59, tzinfo=tz)) == 0
+    assert live.due_batches(datetime(2026, 12, 13, 12, 0, tzinfo=tz)) == 1
+    assert live.due_batches(datetime(2026, 12, 15, 9, 0, tzinfo=tz)) == 2
+    assert live.due_batches(datetime(2027, 2, 1, 12, 0, tzinfo=tz)) == 14
+
+
+def test_owner_days_survive_a_reset_and_demo_changes_do_not(agent, monkeypatch):
+    from vigil import live
+    from vigil.db import outcomes, scores, claims, documents
+    from sqlalchemy import select, delete
+    monkeypatch.setattr(live, "due_batches", lambda now=None: 2)
+    with agent.eng.begin() as conn:
+        b0 = agent.live_batch(conn)
+        b1 = agent.live_batch(conn)
+        assert agent.live_batch(conn) is None            # nothing more is due
+    first = (b0["flagged"] or [b0["audit"]])[0]
+    agent.record_outcome(first, "confirmed", "Mahesh", "payroll overlap checked", log=True)
+    agent.record_outcome(b1["audit"], "cleared", "demo:Visitor", "looks fine")      # a demo change, not logged
+    # what a reset does: the replay tables are rebuilt without the live claims, then the owner log is replayed
+    with agent.eng.begin() as conn:
+        for t in (outcomes, scores, documents, claims):
+            conn.execute(delete(t))
+    agent._ctx = None
+    agent.replay_owner_log()
+    with agent.eng.begin() as conn:
+        oc = {r.claim_id: r.outcome for r in conn.execute(select(outcomes))}
+        batches = live.get(conn, "live_batches", [])
+    assert oc == {first: "confirmed"}                    # the owner's outcome is back; the visitor's is gone
+    assert [b["flagged"] for b in batches] == [b0["flagged"], b1["flagged"]]
+
+
+def test_owner_passcode_is_kept_and_demo_passcode_is_not(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/api2.db")
+    monkeypatch.setenv("VIGIL_WORKER", "0")
+    monkeypatch.setenv("VIGIL_DEMO_PASSCODE", "open-sesame")
+    monkeypatch.setenv("VIGIL_OWNER_PASSCODE", "owner-only")
+    monkeypatch.setenv("VIGIL_API_KEY", "admin")
+    import importlib, vigil.api as api
+    importlib.reload(api)
+    assert api.require_key(None, demo_ok=True, passcode="owner-only") == "owner"
+    assert api.require_key(None, demo_ok=True, passcode="open-sesame") == "demo"
+    assert api._who("demo", "Ann") == "demo:Ann" and api._who("owner", "Mahesh") == "Mahesh"
+    from fastapi.testclient import TestClient
+    with TestClient(api.app) as c:
+        r = c.post("/claims/C99999/outcome", json={"outcome": "cleared", "investigator": "Mahesh", "reason": "fine"},
+                   headers={"X-Vigil-Passcode": "owner-only"})
+        assert r.status_code == 404
+        assert c.get("/live").json()["days"] == []

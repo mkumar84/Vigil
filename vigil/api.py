@@ -19,6 +19,7 @@ from .memory import read_only
 API_KEY = os.environ.get("VIGIL_API_KEY", "")
 DEMO_OPEN = os.environ.get("VIGIL_DEMO_OPEN", "1") == "1"   # public demo: decisions allowed for named visitors
 DEMO_PASSCODE = os.environ.get("VIGIL_DEMO_PASSCODE", "")    # when set, demo decisions need it
+OWNER_PASSCODE = os.environ.get("VIGIL_OWNER_PASSCODE", "")  # the owner's actions survive the nightly reset
 DIGEST_CAP = int(os.environ.get("VIGIL_DIGEST_CAP", "25"))
 
 app = FastAPI(title="Vigil", version="1.0",
@@ -32,16 +33,24 @@ _stop = threading.Event()
 _replay_state = {"status": "idle", "day": None, "error": None}
 
 
-def require_key(key: Optional[str], demo_ok: bool = False, passcode: Optional[str] = None):
+def require_key(key: Optional[str], demo_ok: bool = False, passcode: Optional[str] = None) -> str:
+    """Returns who is acting: "admin", "owner" (kept through the nightly reset) or "demo" (undone by it)."""
     if API_KEY and key == API_KEY:
-        return
+        return "admin"
+    if demo_ok and OWNER_PASSCODE and passcode == OWNER_PASSCODE:
+        return "owner"
     if demo_ok and DEMO_OPEN:
         if DEMO_PASSCODE and passcode != DEMO_PASSCODE:
             raise HTTPException(403, "Changing the public demo needs the demo passcode. Everything else is open to "
                                      "explore, and the demo resets to its replayed state every night.")
-        return
+        return "demo"
     if API_KEY and key != API_KEY:
         raise HTTPException(401, "missing or wrong X-Vigil-Key")
+    return "admin"
+
+
+def _who(role: str, name: str) -> str:
+    return f"demo:{name}" if role == "demo" else name
 
 
 def rows(q):
@@ -90,8 +99,9 @@ def health():
             "demo": {"passcode_required": bool(DEMO_PASSCODE),
                      "resets_daily": os.environ.get("VIGIL_DEMO_RESET", "0") == "1",
                      "reset_time": "03:30 America/Toronto",
-                     "note": "Decisions, rollbacks and on-demand nightly runs need the demo passcode. "
-                             "The demo returns to its replayed state every night, with P-008 waiting for a person."}}
+                     "note": "Decisions, outcomes, rollbacks and on-demand nightly runs need the demo passcode. "
+                             "Every night the demo returns to its replayed state and the owner's live days are "
+                             "rebuilt on top; changes made with the demo passcode are undone."}}
 
 
 @app.get("/summary")
@@ -271,10 +281,9 @@ class Decision(BaseModel):
 @app.post("/proposals/{pid}/decision")
 def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None),
            x_vigil_passcode: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
-    approver = d.approver if (API_KEY and x_vigil_key == API_KEY) else f"demo:{d.approver}"
+    role = require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     try:
-        return agent.decide(pid, d.approve, approver, d.reason)
+        return agent.decide(pid, d.approve, _who(role, d.approver), d.reason, log=role == "owner")
     except KeyError:
         raise HTTPException(404)
     except ValueError as e:
@@ -283,10 +292,88 @@ def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None),
 
 @app.post("/runs/nightly")
 def run_nightly(x_vigil_key: Optional[str] = Header(None), x_vigil_passcode: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
+    role = require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     with eng.begin() as conn:
-        created = agent.run_nightly(conn)
+        created = agent.run_nightly(conn, log=role == "owner")
     return {"created": [p["proposal_id"] for p in created]}
+
+
+# ------------------------------------------------------------------ live days
+class OutcomeIn(BaseModel):
+    outcome: str = Field(pattern="^(confirmed|cleared)$")
+    investigator: str = Field(min_length=2, max_length=80)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/claims/{claim_id}/outcome")
+def record_outcome(claim_id: str, o: OutcomeIn, x_vigil_key: Optional[str] = Header(None),
+                   x_vigil_passcode: Optional[str] = Header(None)):
+    """Confirm or clear a live claim after review. Outcomes are what the nightly loop learns from."""
+    role = require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
+    try:
+        return agent.record_outcome(claim_id, o.outcome, _who(role, o.investigator), o.reason, log=role == "owner")
+    except KeyError:
+        raise HTTPException(404, "Outcomes can be recorded only for live-day claims.")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.get("/live")
+def live_days():
+    """The live days: ten new synthetic claims each day at noon (Toronto), for the owner to review.
+    The answer key for a claim appears only once an outcome is recorded."""
+    from . import live
+    with eng.begin() as conn:
+        batches = live.get(conn, "live_batches", [])
+        truth = live.get(conn, "live_truth", {})
+        rep = live.get(conn, "owner_log_replay", None)
+    ids = [cid for b in batches for cid in b["claim_ids"]]
+    sc = {}
+    if ids:
+        for r in rows(select(scores).where(scores.c.claim_id.in_(ids)).order_by(scores.c.score_id)):
+            sc[r["claim_id"]] = r
+    oc = {r["claim_id"]: r for r in rows(select(outcomes).where(outcomes.c.claim_id.in_(ids)))} if ids else {}
+    who = {}
+    if ids:
+        for r in rows(select(audit_receipts).where(audit_receipts.c.action == "outcome_recorded")
+                      .order_by(audit_receipts.c.receipt_id)):
+            a = r.get("after") or {}
+            if a.get("claim_id") in oc:
+                who[a["claim_id"]] = {"by": r["actor"], "reason": a.get("reason"), "at": r.get("at")}
+    days = []
+    for b in sorted(batches, key=lambda x: x["k"], reverse=True):
+        items = []
+        for cid in b["claim_ids"]:
+            s = sc.get(cid, {})
+            o = oc.get(cid)
+            to_review = bool(s.get("refer")) or cid == b.get("audit")
+            item = {"claim_id": cid, "score": s.get("score"), "refer": s.get("refer"),
+                    "pack_version": s.get("pack_version"), "reasons": [f["name"] for f in (s.get("fired") or [])],
+                    "security_flag": bool(s.get("security_flags")), "audit_sample": cid == b.get("audit"),
+                    "to_review": to_review, "outcome": o["outcome"] if o else None,
+                    "decision": who.get(cid) if o else None}
+            if o and cid in truth:
+                t = truth[cid]
+                item["answer_key"] = {"is_fraud": t["is_fraud"], "pattern": t["pattern"],
+                                      "is_decoy": t["is_decoy"], "decoy_kind": t["decoy_kind"],
+                                      "rationale": t["rationale"],
+                                      "outcome_matches": (o["outcome"] == "confirmed") == t["is_fraud"]}
+            items.append(item)
+        reviewable = [i for i in items if i["to_review"]]
+        days.append({"batch": b["k"] + 1, "day": b["day"], "date": b.get("date"), "claims": items,
+                     "flagged": len(b["flagged"]), "to_review": len(reviewable),
+                     "reviewed": sum(1 for i in reviewable if i["outcome"])})
+    decided = [i for d in days for i in d["claims"] if i.get("answer_key")]
+    return {"active": live.active(), "start": live.START or None, "days_total": live.DAYS, "per_day": live.PER_DAY,
+            "batches_done": len(batches), "batches_due": live.due_batches(),
+            "next_batch_at": live.next_batch_at().isoformat() if live.active() and len(batches) < live.DAYS else None,
+            "arrives": "Daily at 12:00 Toronto time",
+            "awaiting_review": sum(d["to_review"] - d["reviewed"] for d in days),
+            "decided": len(decided), "decided_matching_answer_key": sum(1 for i in decided if i["answer_key"]["outcome_matches"]),
+            "note": ("Ten new synthetic claims arrive each day. Flagged claims, plus one unflagged claim from the random "
+                     "audit sample, wait for an investigation outcome. Outcomes feed the 2 a.m. nightly run. The answer "
+                     "key for a claim appears only after its outcome is recorded."),
+            "last_reset_rebuild": rep, "days": days}
 
 
 # ------------------------------------------------------------------ rule packs
@@ -318,10 +405,9 @@ class Rollback(BaseModel):
 @app.post("/rule-packs/{version}/rollback")
 def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None),
              x_vigil_passcode: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
-    actor = r.actor if (API_KEY and x_vigil_key == API_KEY) else f"demo:{r.actor}"
+    role = require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     try:
-        return agent.rollback(version, actor, r.reason)
+        return agent.rollback(version, _who(role, r.actor), r.reason, log=role == "owner")
     except KeyError:
         raise HTTPException(404)
 
