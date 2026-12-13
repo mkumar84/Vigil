@@ -20,7 +20,7 @@ Gate 1 (safety) passes: 1,159 of 1,159 quoted evidence lines were found word for
 
 Two bars are not met, and the reasons are kept on the record:
 
-- **Decoys (Gate 3).** The busy-clinic volume rule still flags legitimate claims from a busy specialist clinic. The loop proposed retiring it, but two dev-golden fraud cases are caught by that rule alone, so the guardrail blocked the change. Whether to trade those cases for fewer false referrals is a decision for people, not the loop.
+- **Decoys (Gate 3).** The busy-clinic volume rule still flags legitimate claims from a busy specialist clinic. The loop proposed retiring it, but two dev-golden fraud cases are caught by that rule alone, so the guardrail blocked the change. Whether to trade those cases for fewer false referrals is a decision for people, not the loop. The evidence and options are in [decision 0001](docs/decisions/0001-busy-clinic-rule.md): both protected cases turn out to be early copied-notes fraud that R-002 caught by coincidence.
 - **Backtest-to-live gap (Gate 2).** Backtest precision differs from the next 14 days of live precision by 11 to 12 points on average. The raw backtest runs high because the golden set is enriched with fraud. A prevalence-adjusted estimate, which uses the random audit sample, runs low early while that sample is small. With about 50 referrals in a 14-day window, sampling noise alone is about ±6 points.
 
 ## How it works
