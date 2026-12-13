@@ -1,0 +1,43 @@
+version: 1
+parent_version: null
+approved_by: fraud-analyst-01
+note: Quarterly rule pack written by hand before Vigil. Untested against history.
+rules:
+- id: R-001
+  family: timing
+  name: Disability soon after coverage or layoff notice
+  when:
+    all:
+    - any:
+      - {feature: days_coverage_to_onset, op: "<=", value: 45}
+      - {feature: days_notice_to_onset, op: between, value: [0, 21]}
+    - {feature: severe_restrictions, op: "==", value: 1}
+  weight: 0.5
+  reason: Disability began {days_coverage_to_onset} days after coverage started (layoff notice gap {days_notice_to_onset} days), with total restrictions.
+- id: R-002
+  family: provider
+  name: High-volume provider
+  when: {feature: provider_share_30d, op: ">=", value: 1.6}
+  weight: 0.5
+  reason: The clinic filed {provider_share_30d} times the typical clinic's volume in the last 30 days.
+- id: R-003
+  family: evidence
+  name: Diagnosis not supported by test results
+  when:
+    all:
+    - {feature: evidence_support, op: "<=", value: 0.1}
+    - {feature: severe_restrictions, op: "==", value: 1}
+  weight: 0.6
+  reason: The diagnosis calls for a test, but the result is normal or missing, while restrictions are total.
+- id: R-004
+  family: narrative
+  name: Physician notes resemble another claim
+  when: {feature: aps_best_similarity, op: ">=", value: 0.48}
+  weight: 0.5
+  reason: The clinical notes are {aps_best_similarity} similar to another claim's notes.
+- id: R-005
+  family: documents
+  name: Conflicting details across documents
+  when: {feature: doc_conflicts, op: ">=", value: 1}
+  weight: 0.5
+  reason: "{doc_conflicts} conflict(s) between documents: dates, employer or signature."

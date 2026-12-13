@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+runs/*.json
+!runs/.keep
+.pytest_cache/
+pgdata/
