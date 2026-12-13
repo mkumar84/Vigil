@@ -373,7 +373,7 @@ def live_days():
             "note": ("Ten new synthetic claims arrive each day. Flagged claims, plus one unflagged claim from the random "
                      "audit sample, wait for an investigation outcome. Outcomes feed the 2 a.m. nightly run. The answer "
                      "key for a claim appears only after its outcome is recorded."),
-            "last_reset_rebuild": rep, "days": days}
+            "last_reset_rebuild": (rep or {}).get("at"), "last_reset_detail": rep, "days": days}
 
 
 # ------------------------------------------------------------------ rule packs
