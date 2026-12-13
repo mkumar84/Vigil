@@ -68,6 +68,13 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
     """human_from_day: proposals made on or after this day are left pending for a person."""
     rnd = random.Random(seed)
     claims, docs, truth, gold = load(data)
+    meta = json.loads((data / "meta.json").read_text()) if (data / "meta.json").exists() else {}
+    noise = float(meta.get("outcome_noise", 0.0))
+    nrnd = random.Random(seed + 99)          # separate stream: outcome noise does not shift anything else
+
+    def recorded(y: bool) -> bool:
+        """An investigator records the wrong outcome with probability `noise` (v2: 5%)."""
+        return (not y) if noise and nrnd.random() < noise else y
     F = build_all(claims, docs)
     C = {c["claim_id"]: c for c in claims}
     sealed = {g["claim_id"] for g in gold if g["split"] == "sealed"}
@@ -153,9 +160,9 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
             t = truth[cid]
             if res["refer"]:
                 refs += 1
-                pending_outcomes.append((day + rnd.randint(5, 20), cid, t["is_fraud"], "referral"))
+                pending_outcomes.append((day + rnd.randint(5, 20), cid, recorded(t["is_fraud"]), "referral"))
             elif rnd.random() < AUDIT_RATE:
-                pending_outcomes.append((day + rnd.randint(7, 15), cid, t["is_fraud"], "audit"))
+                pending_outcomes.append((day + rnd.randint(7, 15), cid, recorded(t["is_fraud"]), "audit"))
             elif t["is_fraud"] and t["pattern"] == "activity_contradiction" and rnd.random() < EMPLOYER_REPORT_RATE:
                 pending_outcomes.append((day + rnd.randint(1, 5), cid, True, "employer_report"))
             elif t["is_fraud"] and rnd.random() < TIP_RATE:

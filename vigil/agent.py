@@ -412,12 +412,19 @@ class Agent:
                 return None                       # already done (e.g. rebuilt by a reset)
         if any(b["k"] == k for b in batches):
             return None
-        b = live.make_batch(k)
+        key = f"live_batch_data_{k}"
+        b = live.get(conn, key, None)          # stored when first made, so new data versions can't change it
+        if b is None:
+            hard = live.batch_hard_share(k)
+            b = live.make_batch(k, hard=hard)
+            b["data_version"] = 1 if hard == 0 else 2
+            live.put(conn, key, b)
         flagged, unflagged = [], []
         for c in b["claims"]:
             res = self.handle_claim(conn, {"claim": c, "documents": b["docs"][c["claim_id"]]})
             (flagged if res["refer"] else unflagged).append(c["claim_id"])
-        entry = {"k": k, "day": b["day"], "date": live.batch_date(k), "claim_ids": [c["claim_id"] for c in b["claims"]],
+        entry = {"k": k, "day": b["day"], "date": live.batch_date(k), "data_version": b.get("data_version", 1),
+                 "claim_ids": [c["claim_id"] for c in b["claims"]],
                  "flagged": flagged, "audit": live.audit_pick(k, unflagged)}
         batches.append(entry)
         live.put(conn, "live_batches", batches)

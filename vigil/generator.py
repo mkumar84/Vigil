@@ -146,9 +146,14 @@ def misread_date(d: date, r: random.Random) -> str:
         return _iso(d)
 
 
+SECOND_FRAUD_CLINIC = "Bayview Family Health Clinic"   # v2 only: a ring spread over two clinics
+
+
 class World:
-    def __init__(self, seed: int):
+    def __init__(self, seed: int, hard: float = 0.0):
+        """hard: share of each fraud pattern drawn as the harder v2 variant (0 = v1, unchanged)."""
         self.r = random.Random(seed)
+        self.hard = hard
         r = self.r
         self.clinics: list[Clinic] = []
         used = set()
@@ -164,6 +169,10 @@ class World:
         self.fraud_clinic = Clinic(FRAUD_CLINIC, [f"Dr. {_name(r)}" for _ in range(2)], 0.5, kind="fraud")
         self.decoy_clinic = Clinic(DECOY_CLINIC, [f"Dr. {_name(r)}" for _ in range(3)], 2.0, kind="decoy")
         self.clinics += [self.fraud_clinic, self.decoy_clinic]
+        self.fraud_clinic2 = None
+        if hard:
+            self.fraud_clinic2 = Clinic(SECOND_FRAUD_CLINIC, [f"Dr. {_name(r)}" for _ in range(2)], 0.4, kind="fraud")
+            self.clinics.append(self.fraud_clinic2)
         for c in self.clinics:
             c.header = (f"{c.name} electronic record. Visit summary prepared for insurer. "
                         f"Patient identity confirmed and history reviewed with the patient today. "
@@ -308,8 +317,52 @@ class World:
             c.update(diagnosis=dx, dx_group=group, icd=icd, test=test, findings=None)
         c["severity"] = "severe"
 
+    def _paraphrase(self, text: str, group: str) -> str:
+        """Keep about half the sentences of a copied narrative and replace the rest."""
+        r = self.r
+        sents = [x.strip() for x in text.split(". ") if x.strip()]
+        pool = BODY_SENTENCES[group]
+        out = [x if r.random() < 0.5 else r.choice(pool).rstrip(".") for x in sents]
+        kept = sum(1 for a, b in zip(out, sents) if a == b)
+        if kept < 2:
+            out[:2] = sents[:2]
+        return ". ".join(x.rstrip(".") for x in out) + "."
+
+    def apply_fraud_hard(self, c, pat):
+        r = self.r
+        c["variant"] = "hard"
+        if pat == "template_reuse":
+            c["body_override"] = self._paraphrase(r.choice(FRAUD_NARRATIVES), c["dx_group"])
+            self._weak_evidence(c, 0.5)
+        elif pat == "provider_cluster":
+            c["_clinic"] = self.fraud_clinic2
+            c["clinic"] = self.fraud_clinic2.name
+            c["physician"] = r.choice(self.fraud_clinic2.physicians)
+            self._weak_evidence(c, 0.5)
+        elif pat == "suspicious_timing":
+            if r.random() < 0.6:
+                c["coverage_start_day"] = c["onset_day"] - r.randint(30, 45)
+            else:
+                emp = r.choice([e for e in self.employers[:-1] if e.notice_days] or self.employers[:1])
+                c["employer"], c["region"] = emp.name, emp.region
+                c["notice_day"] = c["onset_day"] - r.randint(13, 25)
+            self._weak_evidence(c, 0.4)
+        elif pat == "dx_evidence_mismatch":
+            dx = r.choice([d for d, v in DIAGNOSES.items() if v[2] and v[0] in ("musculoskeletal", "mental health", "injury")])
+            group, icd, test, _ = DIAGNOSES[dx]
+            c.update(diagnosis=dx, dx_group=group, icd=icd, test=test, findings="pending", severity="severe")
+        elif pat == "document_inconsistency":
+            c["conflicts"][r.choice(["onset", "employer", "signature"])] = True
+            self._weak_evidence(c, 0.4)
+        elif pat == "activity_contradiction":
+            c["payroll_overlap"] = r.randint(6, 11)
+            if r.random() < 0.3:
+                self._weak_evidence(c, 1.0)
+
     def apply_fraud(self, c, pat):
         r = self.r
+        if self.hard and r.random() < self.hard:
+            return self.apply_fraud_hard(c, pat)
         if pat == "template_reuse":
             c["body_override"] = r.choice(FRAUD_NARRATIVES)
             self._weak_evidence(c, 0.5)
@@ -482,7 +535,9 @@ class World:
         self.truth.append({"claim_id": c["claim_id"], "day": c["day"], "is_fraud": kind == "fraud",
                            "pattern": sub if kind == "fraud" else None,
                            "is_decoy": kind == "decoy", "decoy_kind": sub if kind == "decoy" else None,
-                           "rationale": rationale,
+                           "rationale": rationale + (" Harder variant: the signal is partial or disguised."
+                                                     if c.get("variant") == "hard" else ""),
+                           **({"variant": "hard"} if c.get("variant") == "hard" else {}),
                            "fields": {"clinic": clinic.name, "employer": c["employer"],
                                       "aps_onset": _iso(onset), "cl_onset": _iso(claimant_onset),
                                       "coverage": _iso(cov), "exam_date": _iso(exam), "signature": _iso(sig),
@@ -490,7 +545,7 @@ class World:
                                       "diagnosis": c["diagnosis"]}})
 
 
-def golden_split(truth: list[dict], seed: int) -> list[dict]:
+def golden_split(truth: list[dict], seed: int, sealed_spec: tuple[int, int, int] = (20, 10, 200)) -> list[dict]:
     """600-claim golden set: dev (400, days 1-59, no activity contradiction) and
     sealed holdout (200, all 90 days)."""
     r = random.Random(seed + 1)
@@ -519,7 +574,7 @@ def golden_split(truth: list[dict], seed: int) -> list[dict]:
     dev = take(early, 40, 20, 400)
     used = {t["claim_id"] for t in dev}
     rest = [t for t in truth if t["claim_id"] not in used]
-    sealed = take(rest, 20, 10, 200)
+    sealed = take(rest, *sealed_spec)
     out = []
     for split, rows in (("dev", dev), ("sealed", sealed)):
         for t in rows:
@@ -528,17 +583,27 @@ def golden_split(truth: list[dict], seed: int) -> list[dict]:
     return out
 
 
+# Fixed before the v2 run: docs/data/v2-design.md
+DATA_VERSIONS = {
+    1: {"hard_share": 0.0, "outcome_noise": 0.0, "sealed": [20, 10, 200]},
+    2: {"hard_share": 0.4, "outcome_noise": 0.05, "sealed": [50, 20, 400]},
+}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data")
     ap.add_argument("--seed", type=int, default=7)
+    ap.add_argument("--version", type=int, default=2, choices=[1, 2])
     a = ap.parse_args()
-    w = World(a.seed)
+    spec = DATA_VERSIONS[a.version]
+    w = World(a.seed, hard=spec["hard_share"])
     w.build()
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    (out / "meta.json").write_text(json.dumps({"version": a.version, "seed": a.seed, **spec}, indent=1) + "\n")
     for name, rows in (("claims", w.claims), ("documents", w.docs), ("truth", w.truth),
-                       ("golden_labels", golden_split(w.truth, a.seed))):
+                       ("golden_labels", golden_split(w.truth, a.seed, tuple(spec["sealed"])))):
         with open(out / f"{name}.jsonl", "w") as f:
             for row in rows:
                 f.write(json.dumps(row) + "\n")

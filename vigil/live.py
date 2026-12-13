@@ -39,10 +39,11 @@ def active() -> bool:
     return start <= datetime.now(TZ).date() <= start + timedelta(days=DAYS + 1)
 
 
-def make_batch(k: int, world_seed: int = 7) -> dict:
-    """Batch k (0-based): about 3 fraud, 1 decoy and 6 legitimate claims, in a shuffled order."""
+def make_batch(k: int, world_seed: int = 7, hard: float = 0.0) -> dict:
+    """Batch k (0-based): about 3 fraud, 1 decoy and 6 legitimate claims, in a shuffled order.
+    hard: share of fraud drawn as the harder v2 variant (batch 1 was made on v1, hard = 0)."""
     from .generator import World
-    w = World(world_seed)                # same clinics and employers as the replay
+    w = World(world_seed, hard=hard)     # same clinics and employers as the replay
     w.r = random.Random(10_000 + k)
     r = w.r
     day = FIRST_DAY + k
@@ -62,6 +63,12 @@ def make_batch(k: int, world_seed: int = 7) -> dict:
     for d in w.docs:
         docs.setdefault(d["claim_id"], []).append(d)
     return {"k": k, "day": day, "claims": w.claims, "docs": docs, "truth": {t["claim_id"]: t for t in w.truth}}
+
+
+def batch_hard_share(k: int) -> float:
+    """Batch 1 (13 Dec) was created on v1 data; later batches use the v2 settings."""
+    from .generator import DATA_VERSIONS
+    return 0.0 if k == 0 else DATA_VERSIONS[2]["hard_share"]
 
 
 def audit_pick(k: int, unflagged: list[str]) -> str | None:

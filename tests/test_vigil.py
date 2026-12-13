@@ -292,3 +292,23 @@ def test_owner_passcode_is_kept_and_demo_passcode_is_not(tmp_path, monkeypatch):
                    headers={"X-Vigil-Passcode": "owner-only"})
         assert r.status_code == 404
         assert c.get("/live").json()["days"] == []
+
+
+def test_live_batches_are_stored_and_batch_one_stays_on_v1(agent, monkeypatch):
+    from vigil import live
+    monkeypatch.setattr(live, "due_batches", lambda now=None: 2)
+    with agent.eng.begin() as conn:
+        e0, e1 = agent.live_batch(conn), agent.live_batch(conn)
+        assert e0["data_version"] == 1 and e1["data_version"] == 2
+        stored = live.get(conn, "live_batch_data_0", None)
+    assert [c["claim_id"] for c in stored["claims"]] == [c["claim_id"] for c in live.make_batch(0)["claims"]]
+    # a later generator change can't alter a stored batch: tamper with the generator and rebuild
+    monkeypatch.setattr(live, "make_batch", lambda *a, **k: (_ for _ in ()).throw(AssertionError("regenerated")))
+    res = agent.replay_owner_log()
+    assert res == {"replayed": 2, "skipped": 0}
+
+
+def test_v1_data_is_unchanged_by_v2_options():
+    from vigil.generator import World
+    a, b = World(7), World(7, hard=0.0)
+    assert [c.name for c in a.clinics] == [c.name for c in b.clinics] and a.fraud_clinic2 is None
