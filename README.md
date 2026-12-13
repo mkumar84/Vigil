@@ -31,7 +31,7 @@ Interactive versions, where each box links to the source lines it describes: [ar
 
 The agent sleeps most of the time and wakes for short runs, following Anthropic's always-on agent pattern: an event inbox, timers, file-based memory, permissions and an outbox.
 
-- **Scoring (day):** deterministic extraction from OCR text, so every feature points to a quoted line, then a versioned YAML rule pack and a 0–1 noisy-OR score. Scoring runs get read-only memory.
+- **Scoring (day):** deterministic extraction from OCR text, so every feature points to a quoted line, then a versioned YAML rule pack and a 0 to 1 noisy-OR score. Scoring runs get read-only memory.
 - **Nightly loop (2 a.m. Toronto):** finds misses, drafts changes within a governed search space, backtests on the dev golden set plus 90 days of outcomes, checks guardrails, and queues at most three proposals.
 - **Publish:** the only code path that writes rules. It needs a named approver and a reason, creates an immutable version, and writes an audit receipt. Rollback creates a new version.
 
@@ -69,12 +69,15 @@ Every proposal carries a healing record (`GET /proposals/{id}/explain`):
 
 ![Explanation data flow: untrusted claim text is extracted and screened, scored by rules, explained by Claude or a template, then graded by Jev with numbers checked in code](docs/diagrams/explanations.svg)
 
-The score is explained by its rules, but the words an adjudicator reads are written by a model. The literal guards (verbatim quotes, numbers from the record) can't catch an explanation that implies guilt, skips a fired rule, or hides what a rule change costs. Vigil grades explanations with [JevEval](https://deepeval.com/docs/metrics-jev-eval). Jev, a decision model, answers fixed questions with calibrated probabilities, and DeepEval turns those into a weighted 0–1 score. No model makes up a score, and the same explanation gets the same grade every run.
+The score is explained by its rules, but the words an adjudicator reads are written by a model. The literal guards (verbatim quotes, numbers from the record) can't catch an explanation that implies guilt, skips a fired rule, or hides what a rule change costs. Vigil grades explanations with [JevEval](https://deepeval.com/docs/metrics-jev-eval). Jev, a decision model, answers fixed questions with calibrated probabilities, and DeepEval turns those into a weighted 0 to 1 score. No model makes up a score, and the same explanation gets the same grade every run.
 
 - Claim explanations, 5 questions: mentions every fired rule; no implied guilt; every statement supported by the input; says what to check next; clarity.
 - Self-healing explanations, 5 questions for Jev: what went wrong; the change as recorded; expected improvement with figures from the record; any cost of the change; clarity. Exact number matching is checked in code instead: TypeSafe documents that Jev doesn't count or match numbers reliably, and an explanation that fails the number check fails outright.
 - The writer (Claude) and the grader (Jev) see the same readable record, with every rate as a percentage.
-- First live run (v3): 38 explanations, average 0.89, 100% passing. Claude averaged 0.88 and the templates 0.90.
+- Paired comparison (v5): on every case where Claude's text is shown, the template for the same case is graded too, so the two compare like for like. 38 explanations, average 0.89, 100% passing.
+  - Self-healing: Claude beat the template on 6 of 6 cases (0.94 against 0.86), mostly by naming what a change would cost.
+  - Claims: the template won 22 of 30 cases (0.89 against 0.88). Claude was clearer and better at saying what to check next, but it added statements the record doesn't support (0.79 against 0.87), so the template stays the safer default for claims.
+  - The first paired run (v4) also found the quote check rejecting 14 of 30 claim explanations for a comma inside the quote marks or a quote of the rule's own reason. Version 5 fixed that. Full figures are in [docs/evals](docs/evals/explanations-claude-vs-template.md).
 - Bars: each explanation passes at 0.8. Gate 1 needs a mean of 0.85 and 90% of explanations passing. Template explanations are graded as the control.
 - Runs weekly from the nightly timer, or on demand (`POST /evals/explanations` with the admin key). Results are at `GET /evals/explanations` and in Gate 1. It never runs on the request path.
 - Needs `TYPESAFE_API_KEY`. Without it, the check reports "not configured" and Gate 1 shows it as pending. Tests run the full pipeline with a stand-in decision model.
