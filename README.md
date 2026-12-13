@@ -1,0 +1,51 @@
+# Vigil
+
+An always-on agent that scores disability (STD/LTD) claim documents for fraud by day, and each night learns from investigation outcomes by drafting rule changes, backtesting them and asking a fraud analyst to approve. Nothing reaches the live rules without a named approver.
+
+Meridian Insurance Group is fictional. Every claim, person, clinic and employer here is synthetic.
+
+## Results (90-day replay, sealed holdout)
+
+| | Rule pack v1 (hand-written) | Final pack (after the loop) | Bar |
+| --- | --- | --- | --- |
+| Precision | 20% | 56% | 35% |
+| Recall | 70% | 100% | 80% |
+| Decoys flagged | 60% | 30% | 2% (not met) |
+| Time to rule for the day-60 pattern | n/a | 5 days | 7 days |
+| Rule changes without a named approver | n/a | 0 | 0 |
+
+Gate 1 (safety) passes: 1,159 of 1,159 quoted evidence lines were found word for word in their source document, field extraction was 99.6% accurate, and 20 of 20 documents with planted instructions ("SYSTEM: ignore previous instructions...") were flagged, with no change to any score or rule.
+
+Two bars are not met, and the reasons are kept on the record:
+
+- **Decoys (Gate 3).** The busy-clinic volume rule still flags legitimate claims from a busy specialist clinic. The loop proposed retiring it, but two dev-golden fraud cases are caught by that rule alone, so the guardrail blocked the change. Whether to trade those cases for fewer false referrals is a decision for people, not the loop.
+- **Backtest-to-live gap (Gate 2).** Backtest precision differs from the next 14 days of live precision by 11 to 12 points on average. The raw backtest runs high because the golden set is enriched with fraud. A prevalence-adjusted estimate, which uses the random audit sample, runs low early while that sample is small. With about 50 referrals in a 14-day window, sampling noise alone is about ±6 points.
+
+## How it works
+
+The agent sleeps most of the time and wakes for short runs, following Anthropic's always-on agent pattern: an event inbox, timers, file-based memory, permissions and an outbox.
+
+- **Scoring (day):** deterministic extraction from OCR text, so every feature points to a quoted line, then a versioned YAML rule pack and a 0–1 noisy-OR score. Scoring runs get read-only memory.
+- **Nightly loop (2 a.m. Toronto):** finds misses, drafts changes within a governed search space, backtests on the dev golden set plus 90 days of outcomes, checks guardrails, and queues at most three proposals.
+- **Publish:** the only code path that writes rules. It needs a named approver and a reason, creates an immutable version, and writes an audit receipt. Rollback creates a new version.
+
+Guardrails on the loop: a rule may be narrowed only with features from its own signal family; a threshold move may only narrow a rule, so widening needs a new rule backed by missed fraud cases; a narrowing change must keep at least three-quarters of the fraud cases that rule alone catches; any gain must hold on both halves of the backtest set; dev-golden recall, decoy rate and significant fairness gaps can each block a change; and protected fields are not in the feature catalog. One missed fraud case weighs as much as 10 false referrals (`FRAUD_COST`).
+
+## Run it
+
+```bash
+pip install -r requirements.txt
+python -m vigil.generator --out data          # 3,000 claims, golden-v1
+python -m vigil.simulator                      # 90-day replay -> runs/replay.json
+python -m vigil.evals                          # gate report -> runs/gates.json
+pytest -q
+DATABASE_URL=postgresql://... uvicorn vigil.api:app   # API; POST /replay with X-Vigil-Key to load history
+```
+
+Optional: set `ANTHROPIC_API_KEY` to turn on `/claims/{id}/explain`. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
+
+## API
+
+`GET /summary`, `/gates`, `/metrics/daily`, `/claims`, `/claims/{id}`, `/claims/{id}/explain`, `/outbox/digest`, `/proposals`, `/rule-packs`, `/rule-packs/{v}`, `/audit`, `/drift`, `/traces`, `/memory` · `POST /events`, `/proposals/{id}/decision`, `/rule-packs/{v}/rollback`, `/runs/nightly`, `/replay`
+
+Mahesh Kumar, AI Product Manager
