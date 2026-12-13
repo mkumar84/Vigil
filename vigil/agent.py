@@ -97,6 +97,11 @@ class Agent:
                                     .order_by(events.c.event_id).limit(limit)).all()
             n = 0
             for ev in rows:
+                if ev.type == "demo.reset":
+                    # restore the replayed demo (P-008 pending again); explanation checks are kept
+                    self.import_replay()
+                    n += 1
+                    continue
                 try:
                     with self.eng.begin() as conn:
                         self._handle(conn, ev.type, ev.payload or {})
@@ -123,6 +128,8 @@ class Agent:
             mem.append("ledger/outcomes.md", f"- day {p.get('day')}: {p['claim_id']} {p['outcome']} ({p.get('source', 'referral')})")
         elif type_ == "nightly.run":
             self.run_nightly(conn, p.get("day"))
+        elif type_ == "demo.reset":
+            pass    # handled outside the event transaction, see process_pending
         elif type_ == "followup.due":
             conn.execute(insert(audit_receipts).values(action="follow_up_due", actor="agent",
                                                        after=p, day=p.get("day")))
@@ -323,21 +330,29 @@ class Agent:
         return {"live_version": new.version, "copied_from": version}
 
     # ------------------------------------------------------------ timers
+    SCHEDULES = {"nightly": (2, 0), "demo_reset": (3, 30)}
+
     def ensure_nightly_schedule(self):
+        names = ["nightly"] + (["demo_reset"] if os.environ.get("VIGIL_DEMO_RESET", "0") == "1" else [])
         with self.eng.begin() as conn:
-            exists = conn.execute(select(timers.c.timer_id).where(and_(timers.c.name == "nightly",
-                                                                       timers.c.status == "scheduled"))).first()
-            if not exists:
-                conn.execute(insert(timers).values(kind="schedule", name="nightly", due_at=self._next_2am(),
-                                                   payload={}, status="scheduled"))
+            for name in names:
+                exists = conn.execute(select(timers.c.timer_id).where(and_(timers.c.name == name,
+                                                                           timers.c.status == "scheduled"))).first()
+                if not exists:
+                    conn.execute(insert(timers).values(kind="schedule", name=name, due_at=self._next_at(*self.SCHEDULES[name]),
+                                                       payload={}, status="scheduled"))
 
     @staticmethod
-    def _next_2am(after: datetime | None = None) -> datetime:
+    def _next_at(hour: int, minute: int, after: datetime | None = None) -> datetime:
         t = (after or datetime.now(TZ)).astimezone(TZ)
-        nxt = t.replace(hour=2, minute=0, second=0, microsecond=0)
+        nxt = t.replace(hour=hour, minute=minute, second=0, microsecond=0)
         if nxt <= t:
             nxt += timedelta(days=1)
         return nxt.astimezone(timezone.utc)
+
+    @staticmethod
+    def _next_2am(after: datetime | None = None) -> datetime:
+        return Agent._next_at(2, 0, after)
 
     def tick(self) -> int:
         """Move due timers into the inbox; reschedule recurring ones."""
@@ -346,14 +361,14 @@ class Agent:
             due = conn.execute(select(timers).where(and_(timers.c.status == "scheduled",
                                                          timers.c.due_at <= db.now()))).all()
             for t in due:
-                kind = "nightly.run" if t.name == "nightly" else "followup.due"
                 conn.execute(update(timers).where(timers.c.timer_id == t.timer_id).values(status="fired"))
                 if t.kind == "schedule":
-                    conn.execute(insert(timers).values(kind="schedule", name=t.name, due_at=self._next_2am(),
+                    h, m = self.SCHEDULES.get(t.name, (2, 0))
+                    conn.execute(insert(timers).values(kind="schedule", name=t.name, due_at=self._next_at(h, m),
                                                        payload=t.payload, status="scheduled"))
                 moved += 1
         for t in due:
-            kind = "nightly.run" if t.name == "nightly" else "followup.due"
+            kind = {"nightly": "nightly.run", "demo_reset": "demo.reset"}.get(t.name, "followup.due")
             self.enqueue(kind, t.payload or {}, dedupe_key=f"timer-{t.timer_id}")
         return moved
 

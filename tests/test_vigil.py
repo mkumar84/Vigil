@@ -169,3 +169,29 @@ def test_number_check_is_exact_and_in_code():
     assert number_check("Precision rises from 43% to 45%, referrals 88 to 84.", rec)["passed"]
     bad = number_check("Precision rises by 2 points to 46%.", rec)
     assert not bad["passed"] and "46" in bad["not_in_record"]
+
+
+def test_demo_decisions_need_passcode(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", f"sqlite:///{tmp_path}/api.db")
+    monkeypatch.setenv("VIGIL_WORKER", "0")
+    monkeypatch.setenv("VIGIL_DEMO_PASSCODE", "open-sesame")
+    monkeypatch.setenv("VIGIL_API_KEY", "admin")
+    import importlib, vigil.api as api
+    importlib.reload(api)
+    from fastapi.testclient import TestClient
+    with TestClient(api.app) as c:
+        body = {"approve": True, "approver": "Visitor", "reason": "looks right"}
+        r = c.post("/proposals/P-999/decision", json=body)
+        assert r.status_code == 403 and "passcode" in r.json()["detail"]
+        r = c.post("/proposals/P-999/decision", json=body, headers={"X-Vigil-Passcode": "open-sesame"})
+        assert r.status_code == 404          # passes the guard, proposal does not exist
+        assert c.post("/runs/nightly").status_code == 403
+        assert c.get("/health").json()["demo"]["passcode_required"] is True
+
+
+def test_reset_schedule_is_0330_toronto():
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    from vigil.agent import Agent
+    t = Agent._next_at(3, 30, datetime(2026, 12, 13, 10, 0, tzinfo=ZoneInfo("America/Toronto")))
+    assert t.astimezone(ZoneInfo("America/Toronto")).strftime("%d %H:%M") == "14 03:30"

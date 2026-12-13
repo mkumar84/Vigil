@@ -17,13 +17,14 @@ from .db import (claims, documents, scores, outcomes, proposals, rule_packs, aud
 from .memory import read_only
 
 API_KEY = os.environ.get("VIGIL_API_KEY", "")
-DEMO_OPEN = os.environ.get("VIGIL_DEMO_OPEN", "1") == "1"   # public demo: anyone may decide, named
+DEMO_OPEN = os.environ.get("VIGIL_DEMO_OPEN", "1") == "1"   # public demo: decisions allowed for named visitors
+DEMO_PASSCODE = os.environ.get("VIGIL_DEMO_PASSCODE", "")    # when set, demo decisions need it
 DIGEST_CAP = int(os.environ.get("VIGIL_DIGEST_CAP", "25"))
 
 app = FastAPI(title="Vigil", version="1.0",
               description="Always-on disability claims fraud agent with governed daily learning "
                           "(fictional Meridian Insurance Group, synthetic data).")
-app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])  # includes X-Vigil-Passcode
 
 eng = db.engine()
 agent = Agent(eng)
@@ -31,8 +32,13 @@ _stop = threading.Event()
 _replay_state = {"status": "idle", "day": None, "error": None}
 
 
-def require_key(key: Optional[str], demo_ok: bool = False):
+def require_key(key: Optional[str], demo_ok: bool = False, passcode: Optional[str] = None):
+    if API_KEY and key == API_KEY:
+        return
     if demo_ok and DEMO_OPEN:
+        if DEMO_PASSCODE and passcode != DEMO_PASSCODE:
+            raise HTTPException(403, "Changing the public demo needs the demo passcode. Everything else is open to "
+                                     "explore, and the demo resets to its replayed state every night.")
         return
     if API_KEY and key != API_KEY:
         raise HTTPException(401, "missing or wrong X-Vigil-Key")
@@ -80,7 +86,12 @@ def health():
     with eng.begin() as conn:
         live = conn.execute(select(rule_packs.c.version).where(rule_packs.c.is_live == True)).scalar()  # noqa: E712
         pend = conn.execute(select(func.count()).select_from(events).where(events.c.status == "pending")).scalar()
-    return {"ok": True, "live_pack": live, "pending_events": pend, "replay": _replay_state}
+    return {"ok": True, "live_pack": live, "pending_events": pend, "replay": _replay_state,
+            "demo": {"passcode_required": bool(DEMO_PASSCODE),
+                     "resets_daily": os.environ.get("VIGIL_DEMO_RESET", "0") == "1",
+                     "reset_time": "03:30 America/Toronto",
+                     "note": "Decisions, rollbacks and on-demand nightly runs need the demo passcode. "
+                             "The demo returns to its replayed state every night, with P-008 waiting for a person."}}
 
 
 @app.get("/summary")
@@ -258,8 +269,9 @@ class Decision(BaseModel):
 
 
 @app.post("/proposals/{pid}/decision")
-def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True)
+def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None),
+           x_vigil_passcode: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     approver = d.approver if (API_KEY and x_vigil_key == API_KEY) else f"demo:{d.approver}"
     try:
         return agent.decide(pid, d.approve, approver, d.reason)
@@ -270,8 +282,8 @@ def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None)):
 
 
 @app.post("/runs/nightly")
-def run_nightly(x_vigil_key: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True)
+def run_nightly(x_vigil_key: Optional[str] = Header(None), x_vigil_passcode: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     with eng.begin() as conn:
         created = agent.run_nightly(conn)
     return {"created": [p["proposal_id"] for p in created]}
@@ -304,8 +316,9 @@ class Rollback(BaseModel):
 
 
 @app.post("/rule-packs/{version}/rollback")
-def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None)):
-    require_key(x_vigil_key, demo_ok=True)
+def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None),
+             x_vigil_passcode: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True, passcode=x_vigil_passcode)
     actor = r.actor if (API_KEY and x_vigil_key == API_KEY) else f"demo:{r.actor}"
     try:
         return agent.rollback(version, actor, r.reason)
