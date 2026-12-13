@@ -201,13 +201,14 @@ def test_compare_pairs_claude_with_template_and_counts_fallbacks():
     from vigil.explain_eval import compare
     q = lambda v: [{"question": "Q1", "value": v, "applicable": True}]
     items = [
-        {"type": "claim", "score": 0.9, "template_score": 0.8, "breakdown": q(1.0), "template_breakdown": q(0.5)},
-        {"type": "claim", "score": 0.85, "template_score": 0.85, "breakdown": q(0.5), "template_breakdown": q(0.5)},
+        {"type": "claim", "source": "template", "score": 0.8, "claude_score": 0.9, "template_score": 0.8, "claude_breakdown": q(1.0), "template_breakdown": q(0.5)},
+        {"type": "claim", "source": "claude:x", "score": 0.85, "claude_score": 0.85, "template_score": 0.85, "claude_breakdown": q(0.5), "template_breakdown": q(0.5)},
         {"type": "claim", "score": 0.9, "fallback_reason": "model output failed the quote check"},
     ]
     c = compare(items)["claim"]
     assert c["pairs"] == 2 and c["claude_better"] == 1 and c["tie"] == 1
     assert c["fallbacks"] == {"model output failed the quote check": 1}
+    assert c["served"] == {"template": 2, "claude": 1}
     assert c["by_question"]["claude"]["Q1"] == 0.75 and c["by_question"]["template"]["Q1"] == 0.5
 
 
@@ -217,3 +218,12 @@ def test_quote_check_ignores_edge_punctuation_but_not_words():
     assert _bad_quotes('Notes say "Totally unable to perform any work," and more.', spans) == []
     assert _bad_quotes('Notes say "Totally unable to perform work."', spans) == ["Totally unable to perform work"]
     assert _plain("# Claim Flagged\n**Score** is 0.7.") == "Score is 0.7."
+
+
+def test_claims_serve_the_template_unless_turned_on(monkeypatch):
+    from vigil import llm
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "x")
+    monkeypatch.delenv("VIGIL_CLAUDE_CLAIMS", raising=False)
+    r = {"score": 0.7, "refer": True, "fired": [{"rule_id": "R-001", "name": "n", "reason": "why", "evidence": []}]}
+    out = llm.explain(r)
+    assert out["source"] == "template" and out["text"].startswith("Referred for review.")

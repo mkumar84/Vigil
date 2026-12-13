@@ -48,7 +48,7 @@ pytest -q
 DATABASE_URL=postgresql://... uvicorn vigil.api:app   # API; POST /replay with X-Vigil-Key to load history
 ```
 
-Optional: set `ANTHROPIC_API_KEY` to turn on Claude explanations, and `TYPESAFE_API_KEY` to grade them with JevEval. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
+Optional: set `ANTHROPIC_API_KEY` to have Claude write rule-change explanations, and `TYPESAFE_API_KEY` to grade explanations with JevEval. Claim explanations use the template by default, because it stayed better grounded in the paired check. Set `VIGIL_CLAUDE_CLAIMS=1` to have Claude write those too. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
 
 ## Self-healing, explained
 
@@ -76,9 +76,9 @@ The score is explained by its rules, but the words an adjudicator reads are writ
 - The writer (Claude) and the grader (Jev) see the same readable record, with every rate as a percentage.
 - Paired comparison (v5): on every case where Claude's text is shown, the template for the same case is graded too, so the two compare like for like. 38 explanations, average 0.89, 100% passing.
   - Self-healing: Claude beat the template on 6 of 6 cases (0.94 against 0.86), mostly by naming what a change would cost.
-  - Claims: the template won 22 of 30 cases (0.89 against 0.88). Claude was clearer and better at saying what to check next, but it added statements the record doesn't support (0.79 against 0.87), so the template stays the safer default for claims.
+  - Claims: the template won 22 of 30 cases (0.89 against 0.88). Claude was clearer and better at saying what to check next, but it added statements the record doesn't support (0.79 against 0.87), so claims are now explained by the template, and Claude writes rule-change explanations only. The weekly check still drafts claim explanations with Claude, without showing them, so the comparison stays current.
   - The first paired run (v4) also found the quote check rejecting 14 of 30 claim explanations for a comma inside the quote marks or a quote of the rule's own reason. Version 5 fixed that. Full figures are in [docs/evals](docs/evals/explanations-claude-vs-template.md).
-- Bars: each explanation passes at 0.8. Gate 1 needs a mean of 0.85 and 90% of explanations passing. Template explanations are graded as the control.
+- Bars: each explanation passes at 0.8. Gate 1 needs a mean of 0.85 and 90% of explanations passing. Gate 1 grades the explanations people are shown: the template for claims, Claude for rule changes.
 - Runs weekly from the nightly timer, or on demand (`POST /evals/explanations` with the admin key). Results are at `GET /evals/explanations` and in Gate 1. It never runs on the request path.
 - Needs `TYPESAFE_API_KEY`. Without it, the check reports "not configured" and Gate 1 shows it as pending. Tests run the full pipeline with a stand-in decision model.
 

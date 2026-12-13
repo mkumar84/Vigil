@@ -12,6 +12,12 @@ import re
 
 MODEL = os.environ.get("VIGIL_LLM_MODEL", "claude-haiku-4-5")
 
+# Serving policy, from the paired explanation checks (docs/evals): Claude writes rule-change
+# explanations, where it beat the template on every case; claim explanations use the template,
+# which stayed better grounded. VIGIL_CLAUDE_CLAIMS=1 turns Claude back on for claims.
+def claude_for_claims() -> bool:
+    return os.environ.get("VIGIL_CLAUDE_CLAIMS") == "1"
+
 
 def template_explanation(result: dict) -> str:
     if not result["fired"]:
@@ -44,10 +50,14 @@ def _quotes_ok(text: str, spans: list[str]) -> bool:
     return not _bad_quotes(text, spans)
 
 
-def explain(result: dict) -> dict:
+def explain(result: dict, use_claude: bool | None = None) -> dict:
+    """Claim explanation. The template is served unless use_claude (or VIGIL_CLAUDE_CLAIMS=1);
+    the weekly check still drafts with Claude as a challenger to keep the comparison current."""
     base = template_explanation(result)
+    if use_claude is None:
+        use_claude = claude_for_claims()
     key = os.environ.get("ANTHROPIC_API_KEY")
-    if not key or not result["fired"]:
+    if not use_claude or not key or not result["fired"]:
         return {"text": base, "source": "template", "template_text": base}
     spans = [sp["quote"] for f in result["fired"] for sp in f["evidence"]]
     reasons = [f["reason"] for f in result["fired"]]

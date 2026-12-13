@@ -27,7 +27,7 @@ os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")   # no usage data lea
 import statistics
 from datetime import datetime, timezone
 
-EVAL_VERSION = "5"        # bump when questions or the input format change; the check re-runs on deploy
+EVAL_VERSION = "6"        # bump when questions or the input format change; the check re-runs on deploy
 THRESHOLD = 0.8          # an explanation passes at 0.8 or above
 GATE_MEAN = 0.85         # Gate 1 bar: mean score across the sample
 GATE_PASS_RATE = 0.90    # Gate 1 bar: share of explanations that pass
@@ -109,6 +109,7 @@ def config() -> dict:
             "configured": configured(), "eval_version": EVAL_VERSION,
             "input_format": "Readable records with every rate written as a percentage, the same text the writer saw.",
             "number_check": NUMBER_CHECK,
+            "serving": "Rule-change explanations are written by Claude. Claim explanations use the template, which stayed better grounded in the paired check; Claude's claim drafts are still graded weekly as a challenger and never shown.",
             "runs": "Offline on a sample: weekly from the nightly timer, or on demand by an admin. Never on the request path."}
 
 
@@ -184,22 +185,27 @@ def compare(items: list) -> dict:
     out = {}
     for t in ("claim", "self_healing"):
         xs = [i for i in items if i["type"] == t]
-        pairs = [i for i in xs if "template_score" in i]
+        pairs = [i for i in xs if "template_score" in i and "claude_score" in i]
         fb = {}
         for i in xs:
-            if i.get("fallback_reason"):
-                fb[i["fallback_reason"]] = fb.get(i["fallback_reason"], 0) + 1
-        d = {"n": len(xs), "claude_shown": len(pairs), "fallbacks": fb}
+            reason = i.get("fallback_reason") or i.get("challenger_fallback_reason")
+            if reason:
+                fb[reason] = fb.get(reason, 0) + 1
+        served = {}
+        for i in xs:
+            k = "claude" if i.get("source", "").startswith("claude") else "template"
+            served[k] = served.get(k, 0) + 1
+        d = {"n": len(xs), "served": served, "fallbacks": fb}
         if pairs:
-            diffs = [i["score"] - i["template_score"] for i in pairs]
+            diffs = [i["claude_score"] - i["template_score"] for i in pairs]
             d.update({
                 "pairs": len(pairs),
-                "claude_mean": round(statistics.mean(i["score"] for i in pairs), 4),
+                "claude_mean": round(statistics.mean(i["claude_score"] for i in pairs), 4),
                 "template_mean": round(statistics.mean(i["template_score"] for i in pairs), 4),
                 "mean_difference": round(statistics.mean(diffs), 4),
                 "claude_better": sum(x > 0.005 for x in diffs), "tie": sum(abs(x) <= 0.005 for x in diffs),
                 "template_better": sum(x < -0.005 for x in diffs),
-                "by_question": {"claude": _q_means([i.get("breakdown") for i in pairs]),
+                "by_question": {"claude": _q_means([i.get("claude_breakdown") for i in pairs]),
                                 "template": _q_means([i.get("template_breakdown") for i in pairs])}})
         out[t] = d
     return out
@@ -217,11 +223,22 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
     hm = _metric("Self-healing explanation quality", HEALING_QUESTIONS, model)
     items = []
     for s in sample:
-        ex = explain({"score": s["score"], "refer": s["refer"], "fired": s["fired"]})
+        row = {"score": s["score"], "refer": s["refer"], "fired": s["fired"]}
+        ex = explain(row)                      # what an adjudicator is shown (the template, by policy)
         inp = claim_input(s)
         r = _measure(cm, inp, ex["text"])
-        items.append({"type": "claim", "id": s["claim_id"], "source": ex["source"].split(" (")[0], "text": ex["text"],
-                      **_fallback(ex), **r, **_paired(cm, inp, ex)})
+        it = {"type": "claim", "id": s["claim_id"], "source": ex["source"].split(" (")[0], "text": ex["text"], **_fallback(ex), **r}
+        if it["source"].startswith("claude"):
+            it.update(_paired(cm, inp, ex), claude_score=r["score"], claude_breakdown=r["breakdown"])
+        else:
+            it.update(template_score=r["score"], template_breakdown=r["breakdown"])
+            ch = explain(row, use_claude=True)  # challenger draft, graded but not shown
+            if ch["source"].startswith("claude"):
+                c = _measure(cm, inp, ch["text"])
+                it.update(claude_text=ch["text"], claude_score=c["score"], claude_breakdown=c["breakdown"])
+            elif "(" in ch.get("source", ""):
+                it.update({"challenger_" + k: v for k, v in _fallback(ch).items()})
+        items.append(it)
     for p in proposal_rows:
         ex = explain_proposal(p)
         rec = healing_input(p)
@@ -231,8 +248,11 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
         if not nc["passed"]:
             r["passed"] = False
             r["reason"] = (r.get("reason") or "") + f"\nNumber check (code): failed; not in record: {', '.join(nc['not_in_record'])}"
-        items.append({"type": "self_healing", "id": p["proposal_id"], "source": ex["source"].split(" (")[0], "text": ex["text"],
-                      **_fallback(ex), **r, **_paired(hm, rec, ex)})
+        it = {"type": "self_healing", "id": p["proposal_id"], "source": ex["source"].split(" (")[0], "text": ex["text"],
+              **_fallback(ex), **r, **_paired(hm, rec, ex)}
+        if it["source"].startswith("claude"):
+            it.update(claude_score=r["score"], claude_breakdown=r["breakdown"])
+        items.append(it)
 
     def summ(xs):
         if not xs:
