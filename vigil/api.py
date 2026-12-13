@@ -53,6 +53,14 @@ def _startup():
     agent.seed()
     if os.environ.get("VIGIL_WORKER", "1") == "1":
         threading.Thread(target=agent.loop, args=(_stop,), daemon=True).start()
+    # first explanation check runs as soon as a TypeSafe key is present, then weekly from the nightly run
+    from .explain_eval import configured
+    if configured():
+        with eng.begin() as conn:
+            done = conn.execute(select(kv.c.value).where(kv.c.key == "explanation_eval")).first()
+            replayed = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).first()
+        if not done and replayed:
+            threading.Thread(target=_run_explanation_job, args=(30, "startup"), daemon=True).start()
     if os.environ.get("VIGIL_AUTO_REPLAY", "0") == "1":
         with eng.begin() as conn:
             done = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).first()
@@ -319,24 +327,28 @@ def explanation_checks():
 @app.post("/evals/explanations")
 def run_explanation_checks(n_claims: int = Query(30, ge=5, le=200), x_vigil_key: Optional[str] = Header(None)):
     require_key(x_vigil_key)          # admin only: each run uses TypeSafe credits
-    from .explain_eval import configured, run_from_db
-    from .agent import store_explanation_eval
+    from .explain_eval import configured
     if not configured():
         raise HTTPException(409, "TYPESAFE_API_KEY is not set on the service")
     if _expl_state["status"] == "running":
         raise HTTPException(409, "a check is already running")
 
-    def job():
-        try:
-            _expl_state.update(status="running", error=None)
-            with eng.begin() as conn:
-                res = run_from_db(conn, n_claims)
-                store_explanation_eval(conn, res, actor="admin")
-            _expl_state.update(status="done")
-        except Exception as e:
-            _expl_state.update(status="failed", error=repr(e)[:500])
-    threading.Thread(target=job, daemon=True).start()
+    threading.Thread(target=_run_explanation_job, args=(n_claims, "admin"), daemon=True).start()
     return {"started": True}
+
+
+def _run_explanation_job(n_claims: int, actor: str):
+    from .explain_eval import run_from_db
+    from .agent import store_explanation_eval
+    try:
+        _expl_state.update(status="running", error=None)
+        with eng.begin() as conn:
+            res = run_from_db(conn, n_claims)
+            store_explanation_eval(conn, res, actor=actor)
+        _expl_state.update(status="done")
+    except Exception as e:
+        _expl_state.update(status="failed", error=repr(e)[:500])
+        print("explanation check failed", repr(e))
 
 
 # ------------------------------------------------------------------ metrics
