@@ -44,6 +44,24 @@ DATABASE_URL=postgresql://... uvicorn vigil.api:app   # API; POST /replay with X
 
 Optional: set `ANTHROPIC_API_KEY` to turn on `/claims/{id}/explain`. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
 
+## Self-healing, explained
+
+Every proposal carries a healing record (`GET /proposals/{id}/explain`):
+
+- **What went wrong:** the trigger, for example "R-002 referred 51 claims with known outcomes; 48 were cleared."
+- **What changes:** the rule condition before and after.
+- **Expected improvement:** backtest precision and recall change in points and relative percent, change in referral volume, and change in decoy rate on the golden set.
+- **Claims affected:** counts and example claim ids for cleared referrals removed, fraud lost, fraud caught and new false referrals.
+- **Guardrails checked:** each check with its pass or fail result.
+- **In plain words:** written by Claude when `ANTHROPIC_API_KEY` is set. Any number Claude uses that isn't in the record sends the answer back to the template.
+
+`GET /metrics/business` also reports whether each change worked: realised precision in the 14 days before and after it was approved, next to the expected gain.
+
+## Metrics
+
+- `GET /metrics/business`: claims, documents by type, referral rate, outcomes by source, a live confusion matrix on known outcomes, a confusion matrix for each rule pack version on the sealed holdout, weekly realised precision, time to decision (investigation days by source, proposal to decision), the feedback loop, and the effect of each change.
+- `GET /metrics/agent`: inbox volume, failures and latency, run duration by kind (live and replay), candidates drafted and why they were dropped, drift alerts, security flags, audit receipts, memory versions and LLM calls.
+
 ## API
 
 `GET /summary`, `/gates`, `/metrics/daily`, `/claims`, `/claims/{id}`, `/claims/{id}/explain`, `/outbox/digest`, `/proposals`, `/rule-packs`, `/rule-packs/{v}`, `/audit`, `/drift`, `/traces`, `/memory` · `POST /events`, `/proposals/{id}/decision`, `/rule-packs/{v}/rollback`, `/runs/nightly`, `/replay`
