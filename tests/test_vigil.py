@@ -195,3 +195,17 @@ def test_reset_schedule_is_0330_toronto():
     from vigil.agent import Agent
     t = Agent._next_at(3, 30, datetime(2026, 12, 13, 10, 0, tzinfo=ZoneInfo("America/Toronto")))
     assert t.astimezone(ZoneInfo("America/Toronto")).strftime("%d %H:%M") == "14 03:30"
+
+
+def test_compare_pairs_claude_with_template_and_counts_fallbacks():
+    from vigil.explain_eval import compare
+    q = lambda v: [{"question": "Q1", "value": v, "applicable": True}]
+    items = [
+        {"type": "claim", "score": 0.9, "template_score": 0.8, "breakdown": q(1.0), "template_breakdown": q(0.5)},
+        {"type": "claim", "score": 0.85, "template_score": 0.85, "breakdown": q(0.5), "template_breakdown": q(0.5)},
+        {"type": "claim", "score": 0.9, "fallback_reason": "model output failed the quote check"},
+    ]
+    c = compare(items)["claim"]
+    assert c["pairs"] == 2 and c["claude_better"] == 1 and c["tie"] == 1
+    assert c["fallbacks"] == {"model output failed the quote check": 1}
+    assert c["by_question"]["claude"]["Q1"] == 0.75 and c["by_question"]["template"]["Q1"] == 0.5

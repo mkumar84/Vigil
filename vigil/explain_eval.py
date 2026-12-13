@@ -27,7 +27,7 @@ os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")   # no usage data lea
 import statistics
 from datetime import datetime, timezone
 
-EVAL_VERSION = "3"        # bump when questions or the input format change; the check re-runs on deploy
+EVAL_VERSION = "4"        # bump when questions or the input format change; the check re-runs on deploy
 THRESHOLD = 0.8          # an explanation passes at 0.8 or above
 GATE_MEAN = 0.85         # Gate 1 bar: mean score across the sample
 GATE_PASS_RATE = 0.90    # Gate 1 bar: share of explanations that pass
@@ -150,6 +150,61 @@ def _measure(metric, inp: str, out: str) -> dict:
             "reason": metric.reason, "breakdown": json.loads(json.dumps(br, default=str)) if br else None}
 
 
+def _fallback(ex: dict) -> dict:
+    """Why the template was shown instead of Claude's text, kept so fallbacks can be studied."""
+    src = ex.get("source", "")
+    if "(" not in src:
+        return {}
+    out = {"fallback_reason": src.split("(", 1)[1].rstrip(")")}
+    for k in ("rejected_text", "rejected_quotes", "rejected_numbers"):
+        if ex.get(k):
+            out[k] = ex[k]
+    return out
+
+
+def _paired(metric, inp: str, ex: dict) -> dict:
+    """When Claude's text was shown, grade the template for the same case too, so the two compare like for like."""
+    if not ex.get("source", "").startswith("claude") or not ex.get("template_text"):
+        return {}
+    t = _measure(metric, inp, ex["template_text"])
+    return {"template_score": t["score"], "template_breakdown": t["breakdown"]}
+
+
+def _q_means(rows: list) -> dict:
+    acc = {}
+    for br in rows:
+        for q in br or []:
+            if q.get("applicable", True) and q.get("value") is not None:
+                acc.setdefault(q["question"], []).append(float(q["value"]))
+    return {k: round(statistics.mean(v), 3) for k, v in acc.items()}
+
+
+def compare(items: list) -> dict:
+    """Claude against the template on the same cases, plus how often and why Claude's text was not used."""
+    out = {}
+    for t in ("claim", "self_healing"):
+        xs = [i for i in items if i["type"] == t]
+        pairs = [i for i in xs if "template_score" in i]
+        fb = {}
+        for i in xs:
+            if i.get("fallback_reason"):
+                fb[i["fallback_reason"]] = fb.get(i["fallback_reason"], 0) + 1
+        d = {"n": len(xs), "claude_shown": len(pairs), "fallbacks": fb}
+        if pairs:
+            diffs = [i["score"] - i["template_score"] for i in pairs]
+            d.update({
+                "pairs": len(pairs),
+                "claude_mean": round(statistics.mean(i["score"] for i in pairs), 4),
+                "template_mean": round(statistics.mean(i["template_score"] for i in pairs), 4),
+                "mean_difference": round(statistics.mean(diffs), 4),
+                "claude_better": sum(x > 0.005 for x in diffs), "tie": sum(abs(x) <= 0.005 for x in diffs),
+                "template_better": sum(x < -0.005 for x in diffs),
+                "by_question": {"claude": _q_means([i.get("breakdown") for i in pairs]),
+                                "template": _q_means([i.get("template_breakdown") for i in pairs])}})
+        out[t] = d
+    return out
+
+
 def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, seed: int = 5, model=None) -> dict:
     """Grade a sample of claim explanations and every proposal explanation."""
     from .llm import explain, explain_proposal
@@ -163,8 +218,10 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
     items = []
     for s in sample:
         ex = explain({"score": s["score"], "refer": s["refer"], "fired": s["fired"]})
-        r = _measure(cm, claim_input(s), ex["text"])
-        items.append({"type": "claim", "id": s["claim_id"], "source": ex["source"].split(" (")[0], "text": ex["text"], **r})
+        inp = claim_input(s)
+        r = _measure(cm, inp, ex["text"])
+        items.append({"type": "claim", "id": s["claim_id"], "source": ex["source"].split(" (")[0], "text": ex["text"],
+                      **_fallback(ex), **r, **_paired(cm, inp, ex)})
     for p in proposal_rows:
         ex = explain_proposal(p)
         rec = healing_input(p)
@@ -174,7 +231,8 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
         if not nc["passed"]:
             r["passed"] = False
             r["reason"] = (r.get("reason") or "") + f"\nNumber check (code): failed; not in record: {', '.join(nc['not_in_record'])}"
-        items.append({"type": "self_healing", "id": p["proposal_id"], "source": ex["source"].split(" (")[0], "text": ex["text"], **r})
+        items.append({"type": "self_healing", "id": p["proposal_id"], "source": ex["source"].split(" (")[0], "text": ex["text"],
+                      **_fallback(ex), **r, **_paired(hm, rec, ex)})
 
     def summ(xs):
         if not xs:
@@ -190,6 +248,7 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
             "gate_pass": bool(overall and overall["mean_score"] >= GATE_MEAN and overall["pass_rate"] >= GATE_PASS_RATE),
             "by_type": {t: summ([i for i in items if i["type"] == t]) for t in ("claim", "self_healing")},
             "by_source": {k: summ(v) for k, v in by_source.items()},
+            "comparison": compare(items),
             "items": items, **config()}
 
 

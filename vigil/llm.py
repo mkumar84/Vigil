@@ -20,19 +20,24 @@ def template_explanation(result: dict) -> str:
     return ("Referred for review. " if result["refer"] else "Below the referral threshold. ") + " ".join(parts)
 
 
-def _quotes_ok(text: str, spans: list[str]) -> bool:
+def _bad_quotes(text: str, spans: list[str]) -> list[str]:
+    bad = []
     for q in re.findall(r"“([^”]+)”|\"([^\"]+)\"", text):
         q = q[0] or q[1]
         if not any(q in s for s in spans):
-            return False
-    return True
+            bad.append(q)
+    return bad
+
+
+def _quotes_ok(text: str, spans: list[str]) -> bool:
+    return not _bad_quotes(text, spans)
 
 
 def explain(result: dict) -> dict:
     base = template_explanation(result)
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key or not result["fired"]:
-        return {"text": base, "source": "template"}
+        return {"text": base, "source": "template", "template_text": base}
     spans = [sp["quote"] for f in result["fired"] for sp in f["evidence"]]
     facts = "\n".join(f"- Rule {f['rule_id']} ({f['name']}): {f['reason']}" for f in result["fired"])
     quotes = "\n".join(f"- {q}" for q in spans[:12])
@@ -46,11 +51,13 @@ def explain(result: dict) -> dict:
         msg = anthropic.Anthropic(api_key=key).messages.create(
             model=MODEL, max_tokens=200, messages=[{"role": "user", "content": prompt}])
         text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
-        if text and _quotes_ok(text, spans):
-            return {"text": text, "source": f"claude:{MODEL}"}
-        return {"text": base, "source": "template (model output failed the quote check)"}
+        bad = _bad_quotes(text, spans) if text else []
+        if text and not bad:
+            return {"text": text, "source": f"claude:{MODEL}", "template_text": base}
+        return {"text": base, "source": "template (model output failed the quote check)", "template_text": base,
+                "rejected_text": text, "rejected_quotes": bad[:5]}
     except Exception as e:
-        return {"text": base, "source": f"template (model unavailable: {type(e).__name__})"}
+        return {"text": base, "source": f"template (model unavailable: {type(e).__name__})", "template_text": base}
 
 
 # ---------------------------------------------------------------- self-healing explanations
@@ -142,7 +149,7 @@ def explain_proposal(p: dict) -> dict:
     base = template_healing(p)
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
-        return {"text": base, "source": "template"}
+        return {"text": base, "source": "template", "template_text": base}
     record = proposal_record(p)
     prompt = ("Explain this proposed fraud-rule change to a fraud analyst and a model-risk reviewer in at most "
               "five short sentences: what went wrong, what the change is, what it is expected to improve and by "
@@ -157,7 +164,8 @@ def explain_proposal(p: dict) -> dict:
         allowed = _numbers(record) | _numbers(base)
         bad = [n for n in _numbers(text) if n not in allowed]
         if text and not bad:
-            return {"text": text, "source": f"claude:{MODEL}"}
-        return {"text": base, "source": "template (model output used numbers not in the record)", "rejected_numbers": bad[:5]}
+            return {"text": text, "source": f"claude:{MODEL}", "template_text": base}
+        return {"text": base, "source": "template (model output used numbers not in the record)", "template_text": base,
+                "rejected_text": text, "rejected_numbers": bad[:5]}
     except Exception as e:
-        return {"text": base, "source": f"template (model unavailable: {type(e).__name__})"}
+        return {"text": base, "source": f"template (model unavailable: {type(e).__name__})", "template_text": base}
