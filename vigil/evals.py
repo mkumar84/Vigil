@@ -94,13 +94,7 @@ def gap_backtest_vs_live(replay, truth):
     return gaps
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--data", default="data")
-    ap.add_argument("--replay", default="runs/replay.json")
-    ap.add_argument("--out", default="runs/gates.json")
-    a = ap.parse_args()
-    data = Path(a.data)
+def compute_gates(data: Path, replay: dict) -> dict:
     claims, docs, truth, gold = load(data)
     by_claim = {}
     for d in docs:
@@ -108,10 +102,9 @@ def main():
     docs_text = {d["doc_id"]: d["ocr_text"] for d in docs}
     F = build_all(claims, docs)
     C = {c["claim_id"]: c for c in claims}
-    replay = json.loads(Path(a.replay).read_text())
     final = RulePack.from_dict({k: v for k, v in replay["packs"][-1].items()
                                 if k in ("version", "rules", "parent_version", "approved_by", "note")})
-    v1 = RulePack.load("rulepacks/v1.yaml")
+    v1 = RulePack.load(Path(__file__).resolve().parent.parent / "rulepacks" / "v1.yaml")
     sealed = [g["claim_id"] for g in gold if g["split"] == "sealed"]
 
     # ---- Gate 1
@@ -182,7 +175,17 @@ def main():
                     "decoy_rate": ev["decoy_rate"] <= BARS["gate3"]["decoy_rate"],
                     "fairness": fair_ok}
     g3["pass"] = all(g3["checks"].values())
-    out = {"bars": BARS, "gate1": g1, "gate2": g2, "gate3": g3}
+    return {"bars": BARS, "gate1": g1, "gate2": g2, "gate3": g3}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default="data")
+    ap.add_argument("--replay", default="runs/replay.json")
+    ap.add_argument("--out", default="runs/gates.json")
+    a = ap.parse_args()
+    out = compute_gates(Path(a.data), json.loads(Path(a.replay).read_text()))
+    g1, g2, g3 = out["gate1"], out["gate2"], out["gate3"]
     Path(a.out).write_text(json.dumps(out, indent=1, default=str))
     print(json.dumps({"gate1": {k: v for k, v in g1.items() if k != "field_misses_sample"},
                       "gate2": {k: v for k, v in g2.items() if k != "gaps"}, "gate3": g3}, indent=1, default=str))

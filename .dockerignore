@@ -1,0 +1,6 @@
+.git
+__pycache__
+runs/*.json
+*.db
+pgdata
+.pytest_cache

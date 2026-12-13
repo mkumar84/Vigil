@@ -1,0 +1,445 @@
+"""The always-on agent: an event inbox, timers, read-only memory for scoring, a
+nightly learning run, an outbox, and a publish step that is the only writer of
+rules. It sleeps most of the time and wakes for short runs.
+"""
+from __future__ import annotations
+
+import json
+import os
+import threading
+import time
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import yaml
+from sqlalchemy import select, insert, update, delete, func, and_, text
+from sqlalchemy.exc import IntegrityError
+
+from . import db
+from .db import (claims, documents, events, timers, rule_packs, scores, outcomes, proposals,
+                 backtests, audit_receipts, golden_labels, memory_files, daily_metrics, drift_alerts, kv)
+from .features import Context, compute_features
+from .learning import Example, nightly_run, apply_change, MAX_PROPOSALS
+from .memory import read_only, writable, INDEX, MemoryWriteDenied
+from .rules import RulePack
+from .scorer import score
+from .tracing import Trace
+
+TZ = ZoneInfo("America/Toronto")
+DATA = Path(os.environ.get("VIGIL_DATA", Path(__file__).resolve().parent.parent / "data"))
+V1 = Path(__file__).resolve().parent.parent / "rulepacks" / "v1.yaml"
+HUMAN_FROM_DAY = int(os.environ.get("VIGIL_HUMAN_FROM_DAY", "62"))
+
+
+def _pack_from_row(row) -> RulePack:
+    return RulePack(row.version, row.rules, row.parent_version, row.approved_by, row.note or "")
+
+
+class Agent:
+    def __init__(self, eng):
+        self.eng = eng
+        db.init(eng)
+        self._ctx: Context | None = None
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ rule packs
+    def live_pack(self, conn) -> RulePack:
+        row = conn.execute(select(rule_packs).where(rule_packs.c.is_live == True)).first()  # noqa: E712
+        if row is None:
+            raise RuntimeError("no live rule pack; seed first")
+        return _pack_from_row(row)
+
+    def _insert_pack(self, conn, pack: RulePack, day=None, live=True):
+        if live:
+            conn.execute(update(rule_packs).values(is_live=False))
+        conn.execute(insert(rule_packs).values(
+            version=pack.version, parent_version=pack.parent_version, approved_by=pack.approved_by,
+            note=pack.note, yaml=pack.to_yaml(), rules=pack.rules, hash=pack.hash, is_live=live,
+            published_day=day))
+        mem = writable(conn, actor=pack.approved_by or "seed")
+        mem.write("rules/live.yaml", pack.to_yaml())
+
+    # ------------------------------------------------------------ inbox
+    def enqueue(self, type_: str, payload: dict, dedupe_key: str | None = None) -> dict:
+        """Fast acknowledgement: write the event and return. Duplicates are ignored."""
+        with self.eng.begin() as conn:
+            try:
+                r = conn.execute(insert(events).values(type=type_, payload=payload, dedupe_key=dedupe_key,
+                                                       status="pending", attempts=0))
+                return {"accepted": True, "event_id": r.inserted_primary_key[0], "duplicate": False}
+            except IntegrityError:
+                pass
+        with self.eng.begin() as conn:
+            row = conn.execute(select(events.c.event_id).where(events.c.dedupe_key == dedupe_key)).first()
+        return {"accepted": True, "event_id": row[0] if row else None, "duplicate": True}
+
+    def process_pending(self, limit: int = 200) -> int:
+        """One active worker; pending events handled in order, in batches."""
+        if not self._lock.acquire(blocking=False):
+            return 0
+        try:
+            with self.eng.begin() as conn:
+                if conn.dialect.name == "postgresql":
+                    got = conn.execute(text("select pg_try_advisory_xact_lock(7701)")).scalar()
+                    if not got:
+                        return 0
+                rows = conn.execute(select(events).where(events.c.status == "pending")
+                                    .order_by(events.c.event_id).limit(limit)).all()
+            n = 0
+            for ev in rows:
+                try:
+                    with self.eng.begin() as conn:
+                        self._handle(conn, ev.type, ev.payload or {})
+                        conn.execute(update(events).where(events.c.event_id == ev.event_id)
+                                     .values(status="done", processed_at=db.now(), attempts=ev.attempts + 1))
+                except Exception as e:  # keep going; record the failure
+                    with self.eng.begin() as conn:
+                        conn.execute(update(events).where(events.c.event_id == ev.event_id)
+                                     .values(status="failed" if ev.attempts >= 2 else "pending",
+                                             attempts=ev.attempts + 1, error=repr(e)[:2000]))
+                n += 1
+            return n
+        finally:
+            self._lock.release()
+
+    def _handle(self, conn, type_: str, p: dict):
+        if type_ == "claim.received":
+            self.handle_claim(conn, p)
+        elif type_ == "outcome.recorded":
+            conn.execute(delete(outcomes).where(outcomes.c.claim_id == p["claim_id"]))
+            conn.execute(insert(outcomes).values(claim_id=p["claim_id"], outcome=p["outcome"],
+                                                 source=p.get("source", "referral"), closed_day=p.get("day")))
+            mem = writable(conn, actor="ledger")
+            mem.append("ledger/outcomes.md", f"- day {p.get('day')}: {p['claim_id']} {p['outcome']} ({p.get('source', 'referral')})")
+        elif type_ == "nightly.run":
+            self.run_nightly(conn, p.get("day"))
+        elif type_ == "followup.due":
+            conn.execute(insert(audit_receipts).values(action="follow_up_due", actor="agent",
+                                                       after=p, day=p.get("day")))
+        else:
+            raise ValueError(f"unknown event type {type_}")
+
+    # ------------------------------------------------------------ scoring
+    def _context(self, conn) -> Context:
+        if self._ctx is None:
+            ctx = Context()
+            docs_by = defaultdict(list)
+            for d in conn.execute(select(documents)).all():
+                docs_by[d.claim_id].append(dict(d._mapping))
+            for c in conn.execute(select(claims).order_by(claims.c.day, claims.c.claim_id)).all():
+                compute_features(dict(c._mapping), docs_by[c.claim_id], ctx, update=True)
+            self._ctx = ctx
+        return self._ctx
+
+    def handle_claim(self, conn, p: dict):
+        claim, docs = p["claim"], p["documents"]
+        tr = Trace(conn, "scoring")
+        with tr.span("store", claim_id=claim["claim_id"]):
+            if conn.execute(select(claims.c.claim_id).where(claims.c.claim_id == claim["claim_id"])).first() is None:
+                conn.execute(insert(claims).values(**{k: claim.get(k) for k in
+                             ("claim_id", "day", "received_date", "product", "claimant", "age_band",
+                              "region", "employer", "dx_group")}))
+                for d in docs:
+                    conn.execute(insert(documents).values(**{k: d.get(k) for k in
+                                 ("doc_id", "claim_id", "doc_type", "received_date", "ocr_text")}))
+        mem = read_only(conn)                 # scoring runs cannot write memory
+        with tr.span("load_memory"):
+            _ = mem.index()
+        pack = self.live_pack(conn)
+        with tr.span("features"):
+            f, ev = compute_features(claim, docs, self._context(conn), update=True)
+        with tr.span("score", pack=pack.version) as s:
+            res = score(f, ev, pack)
+            s["score"] = res["score"]
+            s["refer"] = res["refer"]
+        conn.execute(insert(scores).values(claim_id=claim["claim_id"], pack_version=pack.version,
+                                           score=res["score"], refer=res["refer"], fired=res["fired"],
+                                           security_flags=res["security_flags"], features=f,
+                                           day=claim.get("day"), trace_id=tr.id))
+        if res["security_flags"]:
+            conn.execute(insert(audit_receipts).values(action="security_flag", actor="agent",
+                                                       after={"claim_id": claim["claim_id"],
+                                                              "flags": res["security_flags"]},
+                                                       trace_id=tr.id, day=claim.get("day")))
+        tr.end()
+        return res
+
+    # ------------------------------------------------------------ nightly learning on stored data
+    def _examples(self, conn, day: int | None):
+        sealed = {r[0] for r in conn.execute(select(golden_labels.c.claim_id).where(golden_labels.c.split == "sealed"))}
+        latest = {}
+        for r in conn.execute(select(scores.c.claim_id, scores.c.features, scores.c.day, scores.c.score_id)
+                              .order_by(scores.c.score_id)):
+            latest[r.claim_id] = (r.features, r.day)
+        cl = {r.claim_id: r for r in conn.execute(select(claims))}
+        grp = lambda cid: {"age_band": cl[cid].age_band, "region": cl[cid].region} if cid in cl else {}
+        gl = {r.claim_id: r for r in conn.execute(select(golden_labels))}
+        maxday = day if day is not None else max((d for _, d in latest.values() if d is not None), default=0)
+        labelled = []
+        for r in conn.execute(select(outcomes)):
+            if r.claim_id in sealed or r.claim_id not in latest:
+                continue
+            if r.closed_day is not None and r.closed_day < maxday - 90:
+                continue
+            g = gl.get(r.claim_id)
+            labelled.append(Example(r.claim_id, latest[r.claim_id][0], {}, r.outcome == "confirmed",
+                                    bool(g.is_decoy) if g else False, grp(r.claim_id), r.source))
+        dev = [Example(cid, latest[cid][0], {}, bool(g.is_fraud), bool(g.is_decoy), grp(cid), "golden")
+               for cid, g in gl.items() if g.split == "dev" and cid in latest and (latest[cid][1] or 0) <= maxday]
+        pop = [(f, grp(cid)) for cid, (f, d) in latest.items() if d is not None and d > maxday - 30]
+        return labelled, dev, pop, maxday
+
+    def run_nightly(self, conn, day: int | None = None) -> list[dict]:
+        tr = Trace(conn, "nightly")
+        pack = self.live_pack(conn)
+        with tr.span("gather") as s:
+            labelled, dev, pop, maxday = self._examples(conn, day)
+            s.update(labelled=len(labelled), dev=len(dev), population=len(pop))
+        rejected = {r[0] for r in conn.execute(select(proposals.c.signature).where(proposals.c.status == "rejected"))}
+        pending = conn.execute(select(func.count()).select_from(proposals).where(proposals.c.status == "pending")).scalar()
+        with tr.span("draft_backtest_filter") as s:
+            out = nightly_run(pack, labelled, dev, pop, rejected)
+            s.update(proposals=len(out["proposals"]), dropped=len(out["dropped"]))
+        created = []
+        n0 = conn.execute(select(func.count()).select_from(proposals)).scalar()
+        for i, p in enumerate(out["proposals"][: max(0, MAX_PROPOSALS - pending)]):
+            pid = f"P-{n0 + i + 1:03d}"
+            row = self._proposal_row(p, pid, pack.version, maxday, "pending")
+            conn.execute(insert(proposals).values(**row))
+            conn.execute(insert(backtests).values(proposal_id=pid, dataset="dev golden + 90-day outcomes",
+                                                  precision=p["backtest_after"]["precision"],
+                                                  recall=p["backtest_after"]["recall"],
+                                                  decoy_rate=p["dev_after"]["decoy_rate"],
+                                                  fairness_ratio=p["backtest_after"]["fairness_ratio"]))
+            conn.execute(insert(audit_receipts).values(action="proposal_created", actor="nightly-run",
+                                                       after={"proposal_id": pid, "kind": p["kind"],
+                                                              "rule_id": p.get("rule_id")},
+                                                       trace_id=tr.id, day=maxday))
+            created.append(row)
+        conn.execute(insert(audit_receipts).values(action="nightly_run", actor="agent",
+                                                   after={"proposals": len(created), "dropped": len(out["dropped"]),
+                                                          "dropped_reasons": [d["dropped_because"] for d in out["dropped"]][:20]},
+                                                   trace_id=tr.id, day=maxday))
+        tr.end()
+        return created
+
+    @staticmethod
+    def _proposal_row(p, pid, pack_version, day, status, **extra):
+        draft = {k: p[k] for k in ("when", "added", "changed", "support", "trade") if k in p}
+        return dict(proposal_id=pid, kind=p["kind"], rule_id=p.get("rule_id"), draft=json.loads(json.dumps(draft, default=str)),
+                    rationale=p.get("rationale"), backtest_before=p["backtest_before"],
+                    backtest_after=p["backtest_after"], dev_before=p["dev_before"], dev_after=p["dev_after"],
+                    expected_live_before=p.get("expected_live_precision_before"),
+                    expected_live_after=p.get("expected_live_precision_after"),
+                    net_benefit=p.get("net_benefit"), signature=p.get("signature"),
+                    pack_version=pack_version, status=status, proposed_day=day, **extra)
+
+    # ------------------------------------------------------------ publish: the only writer of rules
+    def decide(self, proposal_id: str, approve: bool, approver: str, reason: str) -> dict:
+        if not approver or not reason:
+            raise ValueError("a named approver and a reason are required")
+        with self.eng.begin() as conn:
+            row = conn.execute(select(proposals).where(proposals.c.proposal_id == proposal_id)).first()
+            if row is None:
+                raise KeyError(proposal_id)
+            if row.status != "pending":
+                raise ValueError(f"proposal is {row.status}")
+            tr = Trace(conn, "publish")
+            pack = self.live_pack(conn)
+            result = {"proposal_id": proposal_id, "status": "rejected"}
+            if approve:
+                if row.kind != "new_rule" and pack.rule(row.rule_id) is None:
+                    raise ValueError("the rule this proposal changes no longer exists")
+                change = {"kind": row.kind, "rule_id": row.rule_id, **row.draft}
+                new = apply_change(pack, change)
+                new.version = pack.version + 1
+                new.parent_version = pack.version
+                new.approved_by = approver
+                new.note = f"{proposal_id}: {reason}"
+                with tr.span("publish", version=new.version):
+                    self._insert_pack(conn, new, day=row.proposed_day)
+                    mem = writable(conn, actor=approver)
+                    mem.append("notes/patterns.md", f"- v{new.version} ({proposal_id}, {approver}): {row.rationale[:240]}")
+                conn.execute(insert(audit_receipts).values(action="publish_rule_pack", actor=approver,
+                                                           before={"version": pack.version, "hash": pack.hash},
+                                                           after={"version": new.version, "hash": new.hash,
+                                                                  "proposal_id": proposal_id},
+                                                           trace_id=tr.id))
+                result = {"proposal_id": proposal_id, "status": "approved", "published_version": new.version}
+            conn.execute(update(proposals).where(proposals.c.proposal_id == proposal_id).values(
+                status=result["status"], decided_by=approver, reason=reason, decided_at=db.now(),
+                published_version=result.get("published_version")))
+            conn.execute(insert(audit_receipts).values(action=f"proposal_{result['status']}", actor=approver,
+                                                       after={"proposal_id": proposal_id, "reason": reason},
+                                                       trace_id=tr.id))
+            tr.end()
+        return result
+
+    def rollback(self, version: int, actor: str, reason: str) -> dict:
+        if not actor or not reason:
+            raise ValueError("a named actor and a reason are required")
+        with self.eng.begin() as conn:
+            target = conn.execute(select(rule_packs).where(rule_packs.c.version == version)).first()
+            if target is None:
+                raise KeyError(version)
+            live = self.live_pack(conn)
+            new = _pack_from_row(target).clone()
+            new.version = live.version + 1
+            new.parent_version = live.version
+            new.approved_by = actor
+            new.note = f"Rollback to v{version}: {reason}"
+            self._insert_pack(conn, new)
+            conn.execute(insert(audit_receipts).values(action="rollback", actor=actor,
+                                                       before={"version": live.version},
+                                                       after={"version": new.version, "copied_from": version,
+                                                              "reason": reason}))
+        return {"live_version": new.version, "copied_from": version}
+
+    # ------------------------------------------------------------ timers
+    def ensure_nightly_schedule(self):
+        with self.eng.begin() as conn:
+            exists = conn.execute(select(timers.c.timer_id).where(and_(timers.c.name == "nightly",
+                                                                       timers.c.status == "scheduled"))).first()
+            if not exists:
+                conn.execute(insert(timers).values(kind="schedule", name="nightly", due_at=self._next_2am(),
+                                                   payload={}, status="scheduled"))
+
+    @staticmethod
+    def _next_2am(after: datetime | None = None) -> datetime:
+        t = (after or datetime.now(TZ)).astimezone(TZ)
+        nxt = t.replace(hour=2, minute=0, second=0, microsecond=0)
+        if nxt <= t:
+            nxt += timedelta(days=1)
+        return nxt.astimezone(timezone.utc)
+
+    def tick(self) -> int:
+        """Move due timers into the inbox; reschedule recurring ones."""
+        moved = 0
+        with self.eng.begin() as conn:
+            due = conn.execute(select(timers).where(and_(timers.c.status == "scheduled",
+                                                         timers.c.due_at <= db.now()))).all()
+            for t in due:
+                kind = "nightly.run" if t.name == "nightly" else "followup.due"
+                conn.execute(update(timers).where(timers.c.timer_id == t.timer_id).values(status="fired"))
+                if t.kind == "schedule":
+                    conn.execute(insert(timers).values(kind="schedule", name=t.name, due_at=self._next_2am(),
+                                                       payload=t.payload, status="scheduled"))
+                moved += 1
+        for t in due:
+            kind = "nightly.run" if t.name == "nightly" else "followup.due"
+            self.enqueue(kind, t.payload or {}, dedupe_key=f"timer-{t.timer_id}")
+        return moved
+
+    def loop(self, stop: threading.Event, every: float = 2.0):
+        self.ensure_nightly_schedule()
+        last_tick = 0.0
+        while not stop.is_set():
+            try:
+                if time.time() - last_tick > 30:
+                    self.tick()
+                    last_tick = time.time()
+                self.process_pending()
+            except Exception as e:  # never let the worker die
+                print("worker error", repr(e))
+            stop.wait(every)
+
+    # ------------------------------------------------------------ seed + replay
+    def seed(self, data: Path = DATA, force: bool = False) -> dict:
+        with self.eng.begin() as conn:
+            have = conn.execute(select(func.count()).select_from(rule_packs)).scalar()
+            if have and not force:
+                return {"seeded": False, "reason": "already seeded"}
+        if force:
+            with self.eng.begin() as conn:
+                for t in reversed(db.md.sorted_tables):
+                    conn.execute(delete(t))
+        L = lambda p: [json.loads(l) for l in open(data / p)]
+        with self.eng.begin() as conn:
+            conn.execute(insert(golden_labels), [{k: g[k] for k in ("claim_id", "split", "is_fraud", "pattern",
+                                                                       "is_decoy", "rationale", "version")}
+                                                 for g in L("golden_labels.jsonl")])
+            mem = writable(conn, actor="seed")
+            mem.write("index.md", INDEX)
+            mem.write("notes/patterns.md", "# Learned patterns\n")
+            mem.write("ledger/outcomes.md", "# Outcome ledger\n")
+            self._insert_pack(conn, RulePack.load(V1), day=0)
+        self._ctx = None
+        return {"seeded": True}
+
+    def import_replay(self, data: Path = DATA, progress=None) -> dict:
+        """Run the 90-day replay and store everything it produced, so the console
+        shows a real history. Decisions in it are by the simulated analyst."""
+        from .simulator import run
+        full = run(data, V1)                                    # simulated analyst decides everything: gates
+        res = run(data, V1, live_log=progress, human_from_day=HUMAN_FROM_DAY)   # stored history
+        L = lambda p: [json.loads(l) for l in open(data / p)]
+        cl = L("claims.jsonl")
+        docs = L("documents.jsonl")
+        from .features import build_all
+        F = build_all(cl, docs)
+        packs = res["packs"]
+        with self.eng.begin() as conn:
+            for t in (scores, outcomes, proposals, backtests, audit_receipts, daily_metrics, drift_alerts,
+                      claims, documents, rule_packs, events, timers):
+                conn.execute(delete(t))
+            conn.execute(insert(claims), [{k: c[k] for k in ("claim_id", "day", "received_date", "product",
+                                                             "claimant", "age_band", "region", "employer",
+                                                             "dx_group")} for c in cl])
+            for i in range(0, len(docs), 2000):
+                conn.execute(insert(documents), docs[i:i + 2000])
+            for pk in packs:
+                rp = RulePack.from_dict({k: pk[k] for k in ("version", "rules", "parent_version", "approved_by", "note")})
+                conn.execute(insert(rule_packs).values(version=rp.version, parent_version=rp.parent_version,
+                                                       approved_by=rp.approved_by, note=rp.note, yaml=rp.to_yaml(),
+                                                       rules=rp.rules, hash=rp.hash, is_live=False,
+                                                       published_day=pk["published_day"]))
+            conn.execute(update(rule_packs).where(rule_packs.c.version == packs[-1]["version"]).values(is_live=True))
+            mem = writable(conn, actor="replay")
+            mem.write("rules/live.yaml", yaml.safe_dump({k: packs[-1][k] for k in ("version", "rules")}, sort_keys=False))
+            by_version = {pk["version"]: RulePack.from_dict({k: pk[k] for k in ("version", "rules", "parent_version", "approved_by", "note")}) for pk in packs}
+            rows = []
+            pack_at_day = {}
+            v = 1
+            for d in range(90):
+                for pk in packs:
+                    if pk["published_day"] <= d:
+                        v = pk["version"]
+                pack_at_day[d] = v
+            for c in cl:
+                f, ev = F[c["claim_id"]]
+                r = score(f, ev, by_version[pack_at_day[c["day"]]])
+                rows.append(dict(claim_id=c["claim_id"], pack_version=r["pack_version"], score=r["score"],
+                                 refer=r["refer"], fired=r["fired"], security_flags=r["security_flags"],
+                                 features=f, day=c["day"], trace_id="replay"))
+            for i in range(0, len(rows), 1000):
+                conn.execute(insert(scores), rows[i:i + 1000])
+            for o in res.get("outcomes", []):
+                conn.execute(insert(outcomes).values(**o))
+            for p in res["proposals"]:
+                row = self._proposal_row(p, p["id"], p["pack_version"], p["proposed_day"], p["status"],
+                                         decided_day=p.get("decided_day"), decided_by=p.get("decided_by"),
+                                         reason=p.get("decision_reason"))
+                conn.execute(insert(proposals).values(**row))
+            for r in res["receipts"]:
+                conn.execute(insert(audit_receipts).values(action=r["action"], actor=r["actor"],
+                                                           after={k: v for k, v in r.items() if k not in ("action", "actor", "day")},
+                                                           day=r["day"], trace_id="replay"))
+            conn.execute(insert(daily_metrics), res["daily"])
+            if res["drift_alerts"]:
+                conn.execute(insert(drift_alerts), res["drift_alerts"])
+            conn.execute(delete(kv).where(kv.c.key.in_(["replay_summary", "sealed_eval"])))
+            conn.execute(insert(kv).values(key="replay_summary", value=json.loads(json.dumps(
+                {**full["summary"], "stored_history_live_pack": res["summary"]["final_pack_version"],
+                 "human_from_day": HUMAN_FROM_DAY}, default=str))))
+        from .evals import compute_gates
+        gates = json.loads(json.dumps(compute_gates(data, full), default=str))
+        gates["note"] = ("Gates use the full 90-day replay in which a simulated analyst decides every proposal. "
+                         f"The stored history leaves proposals from day {HUMAN_FROM_DAY} on pending for a person.")
+        with self.eng.begin() as conn:
+            conn.execute(delete(kv).where(kv.c.key == "gates"))
+            conn.execute(insert(kv).values(key="gates", value=gates))
+        self._ctx = None
+        self.ensure_nightly_schedule()
+        return res["summary"]

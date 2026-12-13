@@ -58,7 +58,12 @@ def load(data: Path):
     return claims, docs, truth, gold
 
 
-def run(data: Path, pack_path: Path, seed: int = 11, live_log=None) -> dict:
+def _key(p):
+    return p["rule_id"] if p["kind"] != "new_rule" else "new:" + "+".join(sorted(leaf_features(p["when"])))
+
+
+def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_day: int | None = None) -> dict:
+    """human_from_day: proposals made on or after this day are left pending for a person."""
     rnd = random.Random(seed)
     claims, docs, truth, gold = load(data)
     F = build_all(claims, docs)
@@ -85,10 +90,15 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None) -> dict:
     rule_hits = defaultdict(lambda: defaultdict(int))
     pid = 0
     nightly_notes = []
+    delivered = []
+    held: list[dict] = []
 
     for day in range(90):
         # ---- morning: analyst decides last night's proposals
-        for p in awaiting:
+        for p in list(awaiting):
+            if human_from_day is not None and p["proposed_day"] >= human_from_day:
+                held.append(p)
+                continue
             ok, why = analyst_policy(p)
             p.update(status="approved" if ok else "rejected", decided_by="simulated-analyst",
                      decided_day=day, decision_reason=why)
@@ -117,6 +127,8 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None) -> dict:
         still = []
         for due, cid, y, src in pending_outcomes:
             if due <= day:
+                delivered.append({"claim_id": cid, "outcome": "confirmed" if y else "cleared",
+                                  "source": src, "closed_day": day})
                 if cid not in sealed:
                     labelled[cid] = (day, ex(cid, y, src))
             else:
@@ -161,6 +173,8 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None) -> dict:
             pop_ids = [cid for cid, s in scored_log.items() if s["day"] > day - 30]
             population = [(F[cid][0], {"age_band": C[cid]["age_band"], "region": C[cid]["region"]}) for cid in pop_ids]
             out = nightly_run(pack, window, dev, population, rejected)
+            held_keys = {_key(h) for h in held}
+            out["proposals"] = [p for p in out["proposals"] if _key(p) not in held_keys][: max(0, 3 - len(held))]
             nightly_notes.append({"day": day, "labelled": len(window), "dev": len(dev),
                                   "dropped": [(d.get("kind"), d.get("rule_id"), d["dropped_because"]) for d in out["dropped"]][:8],
                                   "baseline": out["baseline"]})
@@ -214,6 +228,7 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None) -> dict:
         },
         "packs": packs, "proposals": proposals_log, "receipts": receipts,
         "drift_alerts": drift_alerts, "daily": daily, "nightly_notes": nightly_notes,
+        "outcomes": list({o["claim_id"]: o for o in delivered}.values()),
         "sealed_eval_final": ev_final, "sealed_eval_v1": ev_v1,
     }
 

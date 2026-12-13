@@ -1,0 +1,348 @@
+"""Vigil HTTP API (FastAPI). Run: uvicorn vigil.api:app"""
+from __future__ import annotations
+
+import os
+import threading
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Header, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from sqlalchemy import select, func, desc
+
+from . import db
+from .agent import Agent
+from .db import (claims, documents, scores, outcomes, proposals, rule_packs, audit_receipts,
+                 daily_metrics, drift_alerts, traces, memory_files, kv, events, golden_labels)
+from .memory import read_only
+
+API_KEY = os.environ.get("VIGIL_API_KEY", "")
+DEMO_OPEN = os.environ.get("VIGIL_DEMO_OPEN", "1") == "1"   # public demo: anyone may decide, named
+DIGEST_CAP = int(os.environ.get("VIGIL_DIGEST_CAP", "25"))
+
+app = FastAPI(title="Vigil", version="1.0",
+              description="Always-on disability claims fraud agent with governed daily learning "
+                          "(fictional Meridian Insurance Group, synthetic data).")
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
+
+eng = db.engine()
+agent = Agent(eng)
+_stop = threading.Event()
+_replay_state = {"status": "idle", "day": None, "error": None}
+
+
+def require_key(key: Optional[str], demo_ok: bool = False):
+    if demo_ok and DEMO_OPEN:
+        return
+    if API_KEY and key != API_KEY:
+        raise HTTPException(401, "missing or wrong X-Vigil-Key")
+
+
+def rows(q):
+    with eng.begin() as conn:
+        return [dict(r._mapping) for r in conn.execute(q)]
+
+
+def one(q):
+    r = rows(q)
+    return r[0] if r else None
+
+
+@app.on_event("startup")
+def _startup():
+    agent.seed()
+    if os.environ.get("VIGIL_WORKER", "1") == "1":
+        threading.Thread(target=agent.loop, args=(_stop,), daemon=True).start()
+    if os.environ.get("VIGIL_AUTO_REPLAY", "0") == "1":
+        with eng.begin() as conn:
+            done = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).first()
+        if not done:
+            _start_replay()
+
+
+@app.on_event("shutdown")
+def _shutdown():
+    _stop.set()
+
+
+# ------------------------------------------------------------------ overview
+@app.get("/health")
+def health():
+    with eng.begin() as conn:
+        live = conn.execute(select(rule_packs.c.version).where(rule_packs.c.is_live == True)).scalar()  # noqa: E712
+        pend = conn.execute(select(func.count()).select_from(events).where(events.c.status == "pending")).scalar()
+    return {"ok": True, "live_pack": live, "pending_events": pend, "replay": _replay_state}
+
+
+@app.get("/summary")
+def summary():
+    s = one(select(kv.c.value).where(kv.c.key == "replay_summary"))
+    g = one(select(kv.c.value).where(kv.c.key == "gates"))
+    live = one(select(rule_packs.c.version, rule_packs.c.hash, rule_packs.c.approved_by)
+               .where(rule_packs.c.is_live == True))  # noqa: E712
+    pending = one(select(func.count().label("n")).select_from(proposals).where(proposals.c.status == "pending"))
+    return {"replay": s["value"] if s else None, "gates": g["value"] if g else None,
+            "live_pack": live, "pending_proposals": pending["n"] if pending else 0,
+            "disclaimer": "Meridian Insurance Group is fictional; all data is synthetic."}
+
+
+@app.get("/gates")
+def gates():
+    g = one(select(kv.c.value).where(kv.c.key == "gates"))
+    if not g:
+        raise HTTPException(404, "run the replay first")
+    return g["value"]
+
+
+@app.get("/metrics/daily")
+def metrics_daily():
+    data = rows(select(daily_metrics).order_by(daily_metrics.c.day))
+    with eng.begin() as conn:
+        refs = conn.execute(select(scores.c.day, scores.c.claim_id).where(scores.c.refer == True)).all()  # noqa: E712
+        conf = {r.claim_id: r.outcome for r in conn.execute(select(outcomes.c.claim_id, outcomes.c.outcome))}
+    by = {}
+    for d, cid in refs:
+        b = by.setdefault(d, [0, 0])
+        if cid in conf:
+            b[1] += 1
+            b[0] += conf[cid] == "confirmed"
+    for r in data:
+        c, n = by.get(r["day"], [0, 0])
+        r["referrals_closed"] = n
+        r["referrals_confirmed"] = c
+    return data
+
+
+# ------------------------------------------------------------------ claims
+@app.get("/claims")
+def list_claims(refer: Optional[bool] = None, day: Optional[int] = None, limit: int = Query(50, le=500),
+                offset: int = 0):
+    q = (select(scores.c.claim_id, scores.c.score, scores.c.refer, scores.c.pack_version, scores.c.day,
+                scores.c.fired, scores.c.security_flags, claims.c.product, claims.c.employer, claims.c.region)
+         .join(claims, claims.c.claim_id == scores.c.claim_id))
+    if refer is not None:
+        q = q.where(scores.c.refer == refer)
+    if day is not None:
+        q = q.where(scores.c.day == day)
+    q = q.order_by(desc(scores.c.day), desc(scores.c.score)).limit(limit).offset(offset)
+    out = rows(q)
+    oc = {r["claim_id"]: r for r in rows(select(outcomes))}
+    for r in out:
+        r["reasons"] = [f["name"] for f in (r.pop("fired") or [])]
+        r["outcome"] = oc.get(r["claim_id"], {}).get("outcome")
+        r["security_flag"] = bool(r.pop("security_flags"))
+    return out
+
+
+@app.get("/outbox/digest")
+def digest(day: Optional[int] = None):
+    if day is None:
+        day = one(select(func.max(scores.c.day).label("d")))["d"]
+    refs = list_claims(refer=True, day=day, limit=500)
+    return {"day": day, "cap": DIGEST_CAP, "total_referrals": len(refs), "shown": refs[:DIGEST_CAP],
+            "held_back": max(0, len(refs) - DIGEST_CAP)}
+
+
+@app.get("/claims/{claim_id}")
+def get_claim(claim_id: str):
+    c = one(select(claims).where(claims.c.claim_id == claim_id))
+    if not c:
+        raise HTTPException(404)
+    c["documents"] = rows(select(documents).where(documents.c.claim_id == claim_id).order_by(documents.c.doc_id))
+    c["score"] = one(select(scores).where(scores.c.claim_id == claim_id).order_by(desc(scores.c.score_id)))
+    c["outcome"] = one(select(outcomes).where(outcomes.c.claim_id == claim_id))
+    c.pop("claimant", None)
+    return c
+
+
+@app.get("/claims/{claim_id}/explain")
+def explain_claim(claim_id: str):
+    from .llm import explain
+    s = one(select(scores).where(scores.c.claim_id == claim_id).order_by(desc(scores.c.score_id)))
+    if not s:
+        raise HTTPException(404)
+    return explain({"score": s["score"], "refer": s["refer"], "fired": s["fired"] or []})
+
+
+@app.get("/claims/{claim_id}/score")
+def get_score(claim_id: str):
+    s = one(select(scores).where(scores.c.claim_id == claim_id).order_by(desc(scores.c.score_id)))
+    if not s:
+        raise HTTPException(404)
+    s.pop("features", None)
+    return s
+
+
+# ------------------------------------------------------------------ inbox
+class EventIn(BaseModel):
+    type: str
+    payload: dict
+    dedupe_key: Optional[str] = None
+
+
+@app.post("/events")
+def post_event(e: EventIn, x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key)
+    if e.type not in ("claim.received", "outcome.recorded", "nightly.run", "followup.due"):
+        raise HTTPException(400, "unknown event type")
+    return agent.enqueue(e.type, e.payload, e.dedupe_key)
+
+
+# ------------------------------------------------------------------ proposals
+@app.get("/proposals")
+def list_proposals(status: Optional[str] = None):
+    q = select(proposals).order_by(desc(proposals.c.created_at), desc(proposals.c.proposal_id))
+    if status:
+        q = q.where(proposals.c.status == status)
+    return rows(q)
+
+
+@app.get("/proposals/{pid}")
+def get_proposal(pid: str):
+    p = one(select(proposals).where(proposals.c.proposal_id == pid))
+    if not p:
+        raise HTTPException(404)
+    return p
+
+
+class Decision(BaseModel):
+    approve: bool
+    approver: str = Field(min_length=2, max_length=80)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/proposals/{pid}/decision")
+def decide(pid: str, d: Decision, x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True)
+    approver = d.approver if (API_KEY and x_vigil_key == API_KEY) else f"demo:{d.approver}"
+    try:
+        return agent.decide(pid, d.approve, approver, d.reason)
+    except KeyError:
+        raise HTTPException(404)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+@app.post("/runs/nightly")
+def run_nightly(x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True)
+    with eng.begin() as conn:
+        created = agent.run_nightly(conn)
+    return {"created": [p["proposal_id"] for p in created]}
+
+
+# ------------------------------------------------------------------ rule packs
+@app.get("/rule-packs")
+def list_packs():
+    return rows(select(rule_packs.c.version, rule_packs.c.parent_version, rule_packs.c.approved_by,
+                       rule_packs.c.note, rule_packs.c.hash, rule_packs.c.is_live, rule_packs.c.published_day,
+                       rule_packs.c.created_at).order_by(rule_packs.c.version))
+
+
+@app.get("/rule-packs/live")
+def live_pack():
+    return one(select(rule_packs).where(rule_packs.c.is_live == True))  # noqa: E712
+
+
+@app.get("/rule-packs/{version}")
+def get_pack(version: int):
+    p = one(select(rule_packs).where(rule_packs.c.version == version))
+    if not p:
+        raise HTTPException(404)
+    return p
+
+
+class Rollback(BaseModel):
+    actor: str = Field(min_length=2, max_length=80)
+    reason: str = Field(min_length=3, max_length=500)
+
+
+@app.post("/rule-packs/{version}/rollback")
+def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key, demo_ok=True)
+    actor = r.actor if (API_KEY and x_vigil_key == API_KEY) else f"demo:{r.actor}"
+    try:
+        return agent.rollback(version, actor, r.reason)
+    except KeyError:
+        raise HTTPException(404)
+
+
+# ------------------------------------------------------------------ oversight
+@app.get("/audit")
+def audit(limit: int = Query(100, le=1000), action: Optional[str] = None):
+    q = select(audit_receipts).order_by(desc(audit_receipts.c.receipt_id)).limit(limit)
+    if action:
+        q = q.where(audit_receipts.c.action == action)
+    return rows(q)
+
+
+@app.get("/drift")
+def drift():
+    return rows(select(drift_alerts).order_by(drift_alerts.c.day))
+
+
+@app.get("/traces")
+def list_traces(kind: Optional[str] = None, limit: int = Query(50, le=500)):
+    q = select(traces.c.trace_id, traces.c.kind, traces.c.status, traces.c.started_at, traces.c.ended_at)
+    if kind:
+        q = q.where(traces.c.kind == kind)
+    return rows(q.order_by(desc(traces.c.started_at)).limit(limit))
+
+
+@app.get("/traces/{trace_id}")
+def get_trace(trace_id: str):
+    t = one(select(traces).where(traces.c.trace_id == trace_id))
+    if not t:
+        raise HTTPException(404)
+    return t
+
+
+@app.get("/memory")
+def memory_index():
+    with eng.begin() as conn:
+        m = read_only(conn)
+        return {"index": m.index(), "files": m.list()}
+
+
+@app.get("/memory/{path:path}")
+def memory_file(path: str):
+    with eng.begin() as conn:
+        c = read_only(conn).read(path)
+    if c is None:
+        raise HTTPException(404)
+    return {"path": path, "content": c}
+
+
+@app.get("/golden")
+def golden():
+    with eng.begin() as conn:
+        rs = conn.execute(select(golden_labels.c.split, golden_labels.c.is_fraud, golden_labels.c.is_decoy,
+                                 func.count()).group_by(golden_labels.c.split, golden_labels.c.is_fraud,
+                                                        golden_labels.c.is_decoy)).all()
+    return [{"split": r[0], "is_fraud": r[1], "is_decoy": r[2], "claims": r[3]} for r in rs]
+
+
+# ------------------------------------------------------------------ replay
+def _start_replay():
+    def job():
+        try:
+            _replay_state.update(status="running", error=None)
+            agent.import_replay(progress=lambda d: _replay_state.update(day=d["day"]))
+            _replay_state.update(status="done")
+        except Exception as e:
+            _replay_state.update(status="failed", error=repr(e))
+    threading.Thread(target=job, daemon=True).start()
+
+
+@app.post("/replay")
+def replay(x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key)
+    if _replay_state["status"] == "running":
+        raise HTTPException(409, "replay already running")
+    _start_replay()
+    return {"started": True}
+
+
+@app.get("/replay/status")
+def replay_status():
+    return _replay_state
