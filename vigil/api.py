@@ -91,7 +91,17 @@ def gates():
     g = one(select(kv.c.value).where(kv.c.key == "gates"))
     if not g:
         raise HTTPException(404, "run the replay first")
-    return g["value"]
+    out = g["value"]
+    from .explain_eval import GATE_MEAN, GATE_PASS_RATE, configured
+    e = one(select(kv.c.value).where(kv.c.key == "explanation_eval"))
+    ev = e["value"] if e else None
+    out["gate1"]["explanation_quality"] = {
+        "tool": "DeepEval JevEval",
+        "bar": {"mean_score": GATE_MEAN, "pass_rate": GATE_PASS_RATE},
+        "status": (ev or {}).get("status") or ("not_run" if configured() else "not_configured"),
+        "overall": (ev or {}).get("overall"), "gate_pass": (ev or {}).get("gate_pass"),
+        "ran_at": (ev or {}).get("ran_at")}
+    return out
 
 
 @app.get("/metrics/daily")
@@ -292,6 +302,41 @@ def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None
         return agent.rollback(version, actor, r.reason)
     except KeyError:
         raise HTTPException(404)
+
+
+# ------------------------------------------------------------------ explanation checks (JevEval)
+_expl_state = {"status": "idle", "error": None}
+
+
+@app.get("/evals/explanations")
+def explanation_checks():
+    """Latest JevEval grading of explanations, with the questions, bars and the why."""
+    from .explain_eval import config
+    last = one(select(kv.c.value).where(kv.c.key == "explanation_eval"))
+    return {"config": config(), "latest": last["value"] if last else None, "job": _expl_state}
+
+
+@app.post("/evals/explanations")
+def run_explanation_checks(n_claims: int = Query(30, ge=5, le=200), x_vigil_key: Optional[str] = Header(None)):
+    require_key(x_vigil_key)          # admin only: each run uses TypeSafe credits
+    from .explain_eval import configured, run_from_db
+    from .agent import store_explanation_eval
+    if not configured():
+        raise HTTPException(409, "TYPESAFE_API_KEY is not set on the service")
+    if _expl_state["status"] == "running":
+        raise HTTPException(409, "a check is already running")
+
+    def job():
+        try:
+            _expl_state.update(status="running", error=None)
+            with eng.begin() as conn:
+                res = run_from_db(conn, n_claims)
+                store_explanation_eval(conn, res, actor="admin")
+            _expl_state.update(status="done")
+        except Exception as e:
+            _expl_state.update(status="failed", error=repr(e)[:500])
+    threading.Thread(target=job, daemon=True).start()
+    return {"started": True}
 
 
 # ------------------------------------------------------------------ metrics

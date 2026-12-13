@@ -37,6 +37,14 @@ def _pack_from_row(row) -> RulePack:
     return RulePack(row.version, row.rules, row.parent_version, row.approved_by, row.note or "")
 
 
+def store_explanation_eval(conn, res: dict, actor: str):
+    conn.execute(delete(kv).where(kv.c.key == "explanation_eval"))
+    conn.execute(insert(kv).values(key="explanation_eval", value=json.loads(json.dumps(res, default=str))))
+    conn.execute(insert(audit_receipts).values(action="explanation_check", actor=actor,
+                                               after={"status": res.get("status"), "overall": res.get("overall"),
+                                                      "gate_pass": res.get("gate_pass")}))
+
+
 class Agent:
     def __init__(self, eng):
         self.eng = eng
@@ -218,12 +226,28 @@ class Agent:
                                                               "rule_id": p.get("rule_id")},
                                                        trace_id=tr.id, day=maxday))
             created.append(row)
+        self._weekly_explanation_check(conn, tr)
         conn.execute(insert(audit_receipts).values(action="nightly_run", actor="agent",
                                                    after={"proposals": len(created), "dropped": len(out["dropped"]),
                                                           "dropped_reasons": [d["dropped_because"] for d in out["dropped"]][:20]},
                                                    trace_id=tr.id, day=maxday))
         tr.end()
         return created
+
+    def _weekly_explanation_check(self, conn, tr):
+        """Grade explanations with JevEval once a week, if a TypeSafe key is set."""
+        from . import explain_eval
+        if not explain_eval.configured():
+            return
+        last = conn.execute(select(kv.c.value).where(kv.c.key == "explanation_eval")).scalar()
+        if last and last.get("ran_at"):
+            age = datetime.now(timezone.utc) - datetime.fromisoformat(last["ran_at"])
+            if age < timedelta(days=7):
+                return
+        with tr.span("explanation_check") as s:
+            res = explain_eval.run_from_db(conn)
+            s.update(status=res.get("status"), mean=(res.get("overall") or {}).get("mean_score"))
+        store_explanation_eval(conn, res, actor="nightly-run")
 
     @staticmethod
     def _proposal_row(p, pid, pack_version, day, status, **extra):

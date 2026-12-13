@@ -103,3 +103,61 @@ def test_rollback_creates_a_new_immutable_version(agent):
     assert r["live_version"] == 2 and r["copied_from"] == 1
     with agent.eng.begin() as conn:
         assert agent.live_pack(conn).version == 2
+
+
+# ---------------------------------------------------------------- explanation checks (JevEval)
+class _StubJev:
+    """Stand-in decision model so the JevEval pipeline runs without a TypeSafe key."""
+    @staticmethod
+    def make(p_true=0.95):
+        from deepeval.models.base_model import DeepEvalBaseSystemOneModel
+        from deepeval.models.system_one.schema import SystemOneAnswers, NoulAnswer, ScoreAnswer, NoulQuestion, ScoreQuestion
+
+        class Stub(DeepEvalBaseSystemOneModel):
+            def load_model(self):
+                return None
+
+            def get_model_name(self):
+                return "stub-jev"
+
+            def decide(self, state, questions):
+                a = SystemOneAnswers()
+                for k, q in questions.items():
+                    if isinstance(q, NoulQuestion):
+                        a.nouls[k] = NoulAnswer(probability=p_true)
+                    elif isinstance(q, ScoreQuestion):
+                        top = len(q.levels) - 1
+                        a.scores[k] = ScoreAnswer(score=top, probabilities={i: (1.0 if i == top else 0.0) for i in range(top + 1)}, confidence=1.0)
+                return a, 0.0
+
+            async def a_decide(self, state, questions):
+                return self.decide(state, questions)
+        return Stub("stub-jev")
+
+
+def test_explanation_check_reports_not_configured_without_key(monkeypatch):
+    from vigil import explain_eval
+    monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
+    assert explain_eval.run([], [])["status"] == "not_configured"
+
+
+def test_explanation_check_scores_claims_and_self_healing(world):
+    from vigil import explain_eval
+    claims, docs, F = world
+    pack = RulePack.load(ROOT / "rulepacks" / "v1.yaml")
+    rows = []
+    for cid, (f, ev) in list(F.items())[:200]:
+        r = score(f, ev, pack)
+        rows.append({"claim_id": cid, **r})
+    prop = {"proposal_id": "P-T", "rationale": "R-002 referred 48 claims that cleared.",
+            "healing": {"trigger": {"summary": "R-002 referred 51 claims; 48 cleared."},
+                        "change": {"rule_id": "R-002", "kind": "tighten", "before": {"feature": "a", "op": ">=", "value": 1},
+                                   "after": {"all": [{"feature": "a", "op": ">=", "value": 1}, {"feature": "b", "op": "==", "value": 1}]}},
+                        "expected": {"precision_points": 18.6, "precision_relative_pct": 125.7, "recall_points": 0.0,
+                                     "recall_relative_pct": 0.0, "referrals_change_pct": -55.7}}}
+    out = explain_eval.run(rows, [prop], n_claims=5, model=_StubJev.make())
+    assert out["status"] == "done"
+    assert out["by_type"]["claim"]["n"] == 5 and out["by_type"]["self_healing"]["n"] == 1
+    assert all(0 <= i["score"] <= 1 for i in out["items"]) and out["gate_pass"]
+    low = explain_eval.run(rows, [prop], n_claims=3, model=_StubJev.make(0.2))
+    assert not low["gate_pass"]
