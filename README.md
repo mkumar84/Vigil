@@ -42,7 +42,7 @@ pytest -q
 DATABASE_URL=postgresql://... uvicorn vigil.api:app   # API; POST /replay with X-Vigil-Key to load history
 ```
 
-Optional: set `ANTHROPIC_API_KEY` to turn on `/claims/{id}/explain`. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
+Optional: set `ANTHROPIC_API_KEY` to turn on Claude explanations, and `TYPESAFE_API_KEY` to grade them with JevEval. Claude gets only the fired rules and quoted lines, and its quotes are checked against the source.
 
 ## Self-healing, explained
 
@@ -56,6 +56,16 @@ Every proposal carries a healing record (`GET /proposals/{id}/explain`):
 - **In plain words:** written by Claude when `ANTHROPIC_API_KEY` is set. Any number Claude uses that isn't in the record sends the answer back to the template.
 
 `GET /metrics/business` also reports whether each change worked: realised precision in the 14 days before and after it was approved, next to the expected gain.
+
+## Checking the explanations (DeepEval JevEval)
+
+The score is explained by its rules, but the words an adjudicator reads are written by a model. The literal guards (verbatim quotes, numbers from the record) can't catch an explanation that implies guilt, skips a fired rule, or hides what a rule change costs. Vigil grades explanations with [JevEval](https://deepeval.com/docs/metrics-jev-eval). Jev, a decision model, answers fixed questions with calibrated probabilities, and DeepEval turns those into a weighted 0–1 score. No model makes up a score, and the same explanation gets the same grade every run.
+
+- Claim explanations, 5 questions: mentions every fired rule; no implied guilt; every statement supported by the input; says what to check next; clarity.
+- Self-healing explanations, 6 questions: what went wrong; the change as recorded; expected improvement with figures from the record; any cost of the change; every number in the record; clarity.
+- Bars: each explanation passes at 0.8. Gate 1 needs a mean of 0.85 and 90% of explanations passing. Template explanations are graded as the control.
+- Runs weekly from the nightly timer, or on demand (`POST /evals/explanations` with the admin key). Results are at `GET /evals/explanations` and in Gate 1. It never runs on the request path.
+- Needs `TYPESAFE_API_KEY`. Without it, the check reports "not configured" and Gate 1 shows it as pending. Tests run the full pipeline with a stand-in decision model.
 
 ## Metrics
 
