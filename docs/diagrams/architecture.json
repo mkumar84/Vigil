@@ -1,0 +1,380 @@
+{
+ "schema_version": 1,
+ "diagram_type": "architecture",
+ "meta": {
+  "title": "Vigil: always-on fraud agent, one writer for the rules",
+  "output": "docs/diagrams/architecture.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/mkumar84/Vigil",
+   "provider": "github",
+   "link_mode": "web",
+   "revision": "bab694e7005bbf447d413d4a90478920bee79909"
+  }
+ },
+ "layout": {
+  "mode": "grid",
+  "cols": 5,
+  "cellW": 170,
+  "cellH": 64,
+  "gapX": 96,
+  "gapY": 72,
+  "origin": [
+   40,
+   40
+  ]
+ },
+ "components": [
+  {
+   "id": "intake",
+   "type": "external",
+   "label": "Claims intake",
+   "sublabel": "OCR documents, outcomes",
+   "row": 0,
+   "col": 0
+  },
+  {
+   "id": "api",
+   "type": "backend",
+   "label": "Vigil API",
+   "sublabel": "FastAPI on Railway",
+   "sources": [
+    {
+     "path": "vigil/api.py",
+     "line": 228,
+     "end_line": 232,
+     "label": "POST /events"
+    }
+   ],
+   "row": 0,
+   "col": 1
+  },
+  {
+   "id": "inbox",
+   "type": "database",
+   "label": "Event inbox",
+   "sublabel": "Postgres, deduped",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 73,
+     "end_line": 84,
+     "label": "enqueue"
+    },
+    {
+     "path": "vigil/db.py",
+     "line": 36,
+     "end_line": 45
+    }
+   ],
+   "row": 0,
+   "col": 2
+  },
+  {
+   "id": "timers",
+   "type": "backend",
+   "label": "Timers",
+   "sublabel": "02:00 nightly run",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 335,
+     "end_line": 373,
+     "label": "schedules and tick"
+    }
+   ],
+   "row": 0,
+   "col": 3
+  },
+  {
+   "id": "worker",
+   "type": "backend",
+   "label": "Agent worker",
+   "sublabel": "one active worker",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 86,
+     "end_line": 137,
+     "label": "process_pending"
+    }
+   ],
+   "row": 1,
+   "col": 2
+  },
+  {
+   "id": "scoring",
+   "type": "backend",
+   "label": "Scoring run",
+   "sublabel": "rules, quoted evidence",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 151,
+     "end_line": 182,
+     "label": "handle_claim"
+    },
+    {
+     "path": "vigil/scorer.py",
+     "line": 12,
+     "end_line": 41
+    }
+   ],
+   "row": 1,
+   "col": 1
+  },
+  {
+   "id": "memory",
+   "type": "database",
+   "label": "Memory",
+   "sublabel": "read-only for scoring",
+   "sources": [
+    {
+     "path": "vigil/memory.py",
+     "line": 14,
+     "end_line": 54,
+     "label": "read_only / writable"
+    }
+   ],
+   "row": 2,
+   "col": 0
+  },
+  {
+   "id": "nightly",
+   "type": "backend",
+   "label": "Nightly learning",
+   "sublabel": "draft, backtest, guard",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 209,
+     "end_line": 242,
+     "label": "run_nightly"
+    },
+    {
+     "path": "vigil/learning.py",
+     "line": 360,
+     "end_line": 512,
+     "label": "nightly_run"
+    }
+   ],
+   "row": 1,
+   "col": 3
+  },
+  {
+   "id": "analyst",
+   "type": "external",
+   "label": "Fraud analyst",
+   "sublabel": "named approver",
+   "row": 2,
+   "col": 4
+  },
+  {
+   "id": "publish",
+   "type": "security",
+   "label": "Publish step",
+   "sublabel": "only writer of rules",
+   "tag": "name + reason",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 272,
+     "end_line": 310,
+     "label": "decide"
+    },
+    {
+     "path": "vigil/api.py",
+     "line": 35,
+     "end_line": 44,
+     "label": "passcode guard"
+    }
+   ],
+   "row": 2,
+   "col": 3
+  },
+  {
+   "id": "packs",
+   "type": "database",
+   "label": "Rule packs",
+   "sublabel": "immutable versions",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 62,
+     "end_line": 70,
+     "label": "_insert_pack"
+    },
+    {
+     "path": "vigil/agent.py",
+     "line": 312,
+     "end_line": 330,
+     "label": "rollback"
+    }
+   ],
+   "row": 2,
+   "col": 2
+  },
+  {
+   "id": "audit",
+   "type": "database",
+   "label": "Audit + traces",
+   "sublabel": "every decision",
+   "sources": [
+    {
+     "path": "vigil/db.py",
+     "line": 121,
+     "end_line": 129
+    },
+    {
+     "path": "vigil/tracing.py",
+     "line": 13,
+     "end_line": 38
+    }
+   ],
+   "row": 3,
+   "col": 3
+  },
+  {
+   "id": "outbox",
+   "type": "frontend",
+   "label": "SIU digest",
+   "sublabel": "capped daily outbox",
+   "sources": [
+    {
+     "path": "vigil/api.py",
+     "line": 168,
+     "end_line": 173,
+     "label": "/outbox/digest"
+    }
+   ],
+   "row": 1,
+   "col": 0
+  }
+ ],
+ "boundaries": [
+  {
+   "kind": "security-group",
+   "label": "Rule write path",
+   "wraps": [
+    "publish"
+   ]
+  }
+ ],
+ "connections": [
+  {
+   "id": "c-intake",
+   "from": "intake",
+   "to": "api",
+   "label": "POST /events",
+   "variant": "emphasis"
+  },
+  {
+   "id": "c-enqueue",
+   "from": "api",
+   "to": "inbox",
+   "label": "enqueue"
+  },
+  {
+   "id": "c-timers",
+   "from": "timers",
+   "to": "inbox",
+   "label": "due timers",
+   "variant": "dashed"
+  },
+  {
+   "id": "c-poll",
+   "from": "worker",
+   "to": "inbox",
+   "label": "take pending"
+  },
+  {
+   "id": "c-score",
+   "from": "worker",
+   "to": "scoring",
+   "label": "claim.received",
+   "variant": "emphasis"
+  },
+  {
+   "id": "c-read",
+   "from": "scoring",
+   "to": "memory",
+   "label": "read only",
+   "variant": "security"
+  },
+  {
+   "id": "c-live",
+   "from": "scoring",
+   "to": "packs",
+   "label": "read live pack"
+  },
+  {
+   "id": "c-refer",
+   "from": "scoring",
+   "to": "outbox",
+   "label": "referrals"
+  },
+  {
+   "id": "c-night",
+   "from": "worker",
+   "to": "nightly",
+   "label": "nightly.run",
+   "variant": "dashed"
+  },
+  {
+   "id": "c-card",
+   "from": "nightly",
+   "to": "analyst",
+   "label": "proposal card"
+  },
+  {
+   "id": "c-approve",
+   "from": "analyst",
+   "to": "publish",
+   "label": "approve + reason",
+   "variant": "security"
+  },
+  {
+   "id": "c-version",
+   "from": "publish",
+   "to": "packs",
+   "label": "new version",
+   "variant": "emphasis"
+  },
+  {
+   "id": "c-receipt",
+   "from": "publish",
+   "to": "audit",
+   "label": "receipt"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "rose",
+   "title": "Control",
+   "items": [
+    "Scoring and nightly runs cannot change live rules",
+    "Memory is written only by the publish step (rules/live.yaml) and the outcome ledger",
+    "Analyst decisions reach the publish step through POST /proposals/{id}/decision with a name, a reason and the demo passcode",
+    "Rollback creates a new version; nothing is overwritten"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "Always on",
+   "items": [
+    "Sleeps between events; wakes for short runs",
+    "Inbox deduplicates; one active worker",
+    "02:00 nightly run; weekly explanation check"
+   ]
+  },
+  {
+   "dot": "slate",
+   "title": "Deployment",
+   "items": [
+    "One Railway service (API, worker, timers) with Postgres",
+    "Console on Lovable reads the API; decisions need the demo passcode"
+   ]
+  }
+ ]
+}

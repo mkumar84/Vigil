@@ -1,0 +1,359 @@
+{
+ "schema_version": 2,
+ "diagram_type": "workflow",
+ "meta": {
+  "title": "Self-healing: the agent proposes, a person decides",
+  "output": "docs/diagrams/self-healing.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/mkumar84/Vigil",
+   "provider": "github",
+   "link_mode": "web",
+   "revision": "bab694e7005bbf447d413d4a90478920bee79909"
+  },
+  "legend": {
+   "entries": {
+    "security": {
+     "label": "Guardrail or human gate"
+    },
+    "messagebus": {
+     "label": "Logged, not shown"
+    },
+    "backend": {
+     "label": "Agent step"
+    },
+    "database": {
+     "label": "Versioned record"
+    },
+    "external": {
+     "label": "Outside the agent"
+    }
+   }
+  }
+ },
+ "lanes": [
+  {
+   "id": "claims",
+   "label": "Claims and outcomes"
+  },
+  {
+   "id": "nightly",
+   "label": "Nightly run, 02:00"
+  },
+  {
+   "id": "guard",
+   "label": "Guardrails",
+   "variant": "exception"
+  },
+  {
+   "id": "people",
+   "label": "Human decision"
+  }
+ ],
+ "phases": [
+  {
+   "id": "learn",
+   "label": "Learn from outcomes",
+   "fromCol": 0,
+   "toCol": 2
+  },
+  {
+   "id": "test",
+   "label": "Draft and test",
+   "fromCol": 3,
+   "toCol": 4,
+   "variant": "emphasis"
+  },
+  {
+   "id": "decide",
+   "label": "Decide and publish",
+   "fromCol": 5,
+   "toCol": 5,
+   "variant": "dashed"
+  }
+ ],
+ "mainPath": [
+  "outcomes",
+  "gather",
+  "misses",
+  "draft",
+  "backtest",
+  "guards",
+  "analyst",
+  "publish",
+  "scoring"
+ ],
+ "nodes": [
+  {
+   "id": "outcomes",
+   "lane": "claims",
+   "col": 0,
+   "type": "external",
+   "label": "Investigation outcomes",
+   "sublabel": "confirmed or cleared",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 120,
+     "end_line": 137,
+     "label": "outcome.recorded"
+    }
+   ]
+  },
+  {
+   "id": "gather",
+   "lane": "nightly",
+   "col": 1,
+   "type": "backend",
+   "label": "Gather",
+   "sublabel": "90 days + dev golden",
+   "tag": "holdout never used",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 185,
+     "end_line": 207,
+     "label": "_examples"
+    }
+   ]
+  },
+  {
+   "id": "misses",
+   "lane": "nightly",
+   "col": 2,
+   "type": "backend",
+   "label": "Find misses",
+   "sublabel": "missed fraud, cleared referrals",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 224,
+     "end_line": 260,
+     "label": "draft_changes"
+    }
+   ]
+  },
+  {
+   "id": "draft",
+   "lane": "nightly",
+   "col": 3,
+   "type": "backend",
+   "label": "Draft change",
+   "sublabel": "rule's own signal family",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 38,
+     "end_line": 57,
+     "label": "FAMILIES"
+    },
+    {
+     "path": "vigil/learning.py",
+     "line": 261,
+     "end_line": 338
+    }
+   ]
+  },
+  {
+   "id": "backtest",
+   "lane": "nightly",
+   "col": 4,
+   "type": "backend",
+   "label": "Backtest",
+   "sublabel": "precision, recall, decoys",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 145,
+     "end_line": 169,
+     "label": "backtest"
+    }
+   ]
+  },
+  {
+   "id": "guards",
+   "lane": "guard",
+   "col": 4,
+   "type": "security",
+   "label": "Guardrail checks",
+   "sublabel": "stability, recall, decoys, fairness",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 414,
+     "end_line": 496,
+     "label": "nightly_run checks"
+    }
+   ]
+  },
+  {
+   "id": "dropped",
+   "lane": "guard",
+   "col": 3,
+   "type": "messagebus",
+   "label": "Dropped, logged",
+   "sublabel": "never shown as a proposal",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 377,
+     "end_line": 395
+    }
+   ]
+  },
+  {
+   "id": "analyst",
+   "lane": "people",
+   "col": 4,
+   "type": "security",
+   "label": "Analyst decides",
+   "sublabel": "name + reason required",
+   "tag": "max 3 a night",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 272,
+     "end_line": 310,
+     "label": "decide"
+    }
+   ]
+  },
+  {
+   "id": "rejected",
+   "lane": "people",
+   "col": 3,
+   "type": "external",
+   "label": "Rejected",
+   "sublabel": "kept, not re-proposed",
+   "sources": [
+    {
+     "path": "vigil/learning.py",
+     "line": 377,
+     "end_line": 379,
+     "label": "rejected signatures"
+    }
+   ]
+  },
+  {
+   "id": "publish",
+   "lane": "people",
+   "col": 5,
+   "type": "database",
+   "label": "Publish vN+1",
+   "sublabel": "immutable, audit receipt",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 62,
+     "end_line": 70,
+     "label": "_insert_pack"
+    }
+   ]
+  },
+  {
+   "id": "scoring",
+   "lane": "claims",
+   "col": 5,
+   "type": "backend",
+   "label": "Next claims scored",
+   "sublabel": "with the new version",
+   "sources": [
+    {
+     "path": "vigil/agent.py",
+     "line": 151,
+     "end_line": 182,
+     "label": "handle_claim"
+    }
+   ]
+  }
+ ],
+ "edges": [
+  {
+   "id": "e1",
+   "from": "outcomes",
+   "to": "gather",
+   "label": "labels",
+   "variant": "emphasis"
+  },
+  {
+   "id": "e2",
+   "from": "gather",
+   "to": "misses"
+  },
+  {
+   "id": "e3",
+   "from": "misses",
+   "to": "draft"
+  },
+  {
+   "id": "e4",
+   "from": "draft",
+   "to": "backtest"
+  },
+  {
+   "id": "e5",
+   "from": "backtest",
+   "to": "guards",
+   "label": "with and without"
+  },
+  {
+   "id": "e6",
+   "from": "guards",
+   "to": "analyst",
+   "label": "passes: proposal card",
+   "variant": "emphasis"
+  },
+  {
+   "id": "e7",
+   "from": "guards",
+   "to": "dropped",
+   "label": "fails",
+   "variant": "security",
+   "role": "error"
+  },
+  {
+   "id": "e8",
+   "from": "analyst",
+   "to": "publish",
+   "label": "approve",
+   "variant": "emphasis"
+  },
+  {
+   "id": "e9",
+   "from": "analyst",
+   "to": "rejected",
+   "label": "reject",
+   "variant": "security",
+   "role": "error"
+  },
+  {
+   "id": "e10",
+   "from": "publish",
+   "to": "scoring",
+   "label": "live pack",
+   "variant": "emphasis"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "rose",
+   "title": "Guardrails before a person sees it",
+   "items": [
+    "Gain holds on both halves of the backtest set",
+    "Golden dev recall falls no more than 2 points",
+    "Decoy rate stays at or under 2% or today's level",
+    "No new significant flag-rate gap by age band or region",
+    "No protected fields; thresholds only narrow a rule"
+   ]
+  },
+  {
+   "dot": "cyan",
+   "title": "What the analyst sees",
+   "items": [
+    "What went wrong, the change, expected effect in points and percent",
+    "Claims affected, guardrails checked, plain-language explanation graded by JevEval"
+   ]
+  }
+ ]
+}

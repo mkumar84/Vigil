@@ -4,6 +4,8 @@ An always-on agent that scores disability (STD/LTD) claim documents for fraud by
 
 Meridian Insurance Group is fictional. Every claim, person, clinic and employer here is synthetic.
 
+**Live demo: [vigilclaimsai.com](https://vigilclaimsai.com).** Everything is open to explore. Approving, rejecting, rolling back or running the nightly loop needs a demo passcode, and the demo resets to its replayed state every night at 3:30 a.m. Toronto time.
+
 ## Results (90-day replay, sealed holdout)
 
 | | Rule pack v1 (hand-written) | Final pack (after the loop) | Bar |
@@ -22,6 +24,10 @@ Two bars are not met, and the reasons are kept on the record:
 - **Backtest-to-live gap (Gate 2).** Backtest precision differs from the next 14 days of live precision by 11 to 12 points on average. The raw backtest runs high because the golden set is enriched with fraud. A prevalence-adjusted estimate, which uses the random audit sample, runs low early while that sample is small. With about 50 referrals in a 14-day window, sampling noise alone is about ±6 points.
 
 ## How it works
+
+![Vigil architecture: claim events wake a scoring run with read-only memory; a nightly run drafts and backtests changes; only the publish step, after a named analyst decides, writes a new rule pack](docs/diagrams/architecture.svg)
+
+Interactive versions, where each box links to the source lines it describes: [architecture](docs/diagrams/architecture.html), [self-healing loop](docs/diagrams/self-healing.html), [explanation checks](docs/diagrams/explanations.html). Download and open them in a browser. All three diagrams are built with [Archify](https://github.com/tt-a1i/archify), and their source citations were checked against this repository.
 
 The agent sleeps most of the time and wakes for short runs, following Anthropic's always-on agent pattern: an event inbox, timers, file-based memory, permissions and an outbox.
 
@@ -46,6 +52,8 @@ Optional: set `ANTHROPIC_API_KEY` to turn on Claude explanations, and `TYPESAFE_
 
 ## Self-healing, explained
 
+![Self-healing loop: outcomes feed the nightly run, which drafts a change and backtests it; failed guardrails drop it, passing changes go to an analyst, and approval publishes a new version](docs/diagrams/self-healing.svg)
+
 Every proposal carries a healing record (`GET /proposals/{id}/explain`):
 
 - **What went wrong:** the trigger, for example "R-002 referred 51 claims with known outcomes; 48 were cleared."
@@ -58,6 +66,8 @@ Every proposal carries a healing record (`GET /proposals/{id}/explain`):
 `GET /metrics/business` also reports whether each change worked: realised precision in the 14 days before and after it was approved, next to the expected gain.
 
 ## Checking the explanations (DeepEval JevEval)
+
+![Explanation data flow: untrusted claim text is extracted and screened, scored by rules, explained by Claude or a template, then graded by Jev with numbers checked in code](docs/diagrams/explanations.svg)
 
 The score is explained by its rules, but the words an adjudicator reads are written by a model. The literal guards (verbatim quotes, numbers from the record) can't catch an explanation that implies guilt, skips a fired rule, or hides what a rule change costs. Vigil grades explanations with [JevEval](https://deepeval.com/docs/metrics-jev-eval). Jev, a decision model, answers fixed questions with calibrated probabilities, and DeepEval turns those into a weighted 0–1 score. No model makes up a score, and the same explanation gets the same grade every run.
 

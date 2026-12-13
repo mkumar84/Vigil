@@ -5,3 +5,7 @@ runs/*.json
 !runs/.keep
 .pytest_cache/
 pgdata/
+docs/diagrams/*.browser-check.json
+docs/diagrams/*.delivery.json
+docs/diagrams/*.finalize*.json
+docs/diagrams/review-*/

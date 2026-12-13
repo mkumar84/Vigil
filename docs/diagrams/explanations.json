@@ -1,0 +1,269 @@
+{
+ "schema_version": 1,
+ "diagram_type": "dataflow",
+ "meta": {
+  "title": "From untrusted claim text to a graded explanation",
+  "output": "docs/diagrams/explanations.html",
+  "quality_profile": "showcase",
+  "locale": "en",
+  "repository": {
+   "url": "https://github.com/mkumar84/Vigil",
+   "provider": "github",
+   "link_mode": "web",
+   "revision": "bab694e7005bbf447d413d4a90478920bee79909"
+  },
+  "legend": {
+   "entries": {
+    "security": {
+     "label": "Untrusted text or a check on it"
+    },
+    "emphasis": {
+     "label": "Main path"
+    },
+    "dashed": {
+     "label": "Weekly, offline"
+    }
+   }
+  }
+ },
+ "stages": [
+  {
+   "label": "Untrusted input"
+  },
+  {
+   "label": "Extract and screen"
+  },
+  {
+   "label": "Score"
+  },
+  {
+   "label": "Explain"
+  },
+  {
+   "label": "Grade"
+  }
+ ],
+ "nodes": [
+  {
+   "id": "docs",
+   "type": "external",
+   "label": "Claim documents",
+   "sublabel": "OCR text, may hold injected text",
+   "stage": 0,
+   "row": 1
+  },
+  {
+   "id": "extract",
+   "type": "backend",
+   "label": "Field extraction",
+   "sublabel": "regex, keeps exact lines",
+   "stage": 1,
+   "row": 0,
+   "sources": [
+    {
+     "path": "vigil/features.py",
+     "line": 73,
+     "end_line": 87,
+     "label": "extract"
+    }
+   ]
+  },
+  {
+   "id": "screen",
+   "type": "security",
+   "label": "Injection screen",
+   "sublabel": "flags, never obeys",
+   "stage": 1,
+   "row": 2,
+   "sources": [
+    {
+     "path": "vigil/features.py",
+     "line": 42,
+     "end_line": 48,
+     "label": "INJECTION_RE"
+    },
+    {
+     "path": "vigil/features.py",
+     "line": 271,
+     "end_line": 279
+    }
+   ]
+  },
+  {
+   "id": "score",
+   "type": "backend",
+   "label": "Rule scoring",
+   "sublabel": "fired rules + quoted lines",
+   "stage": 2,
+   "row": 1,
+   "sources": [
+    {
+     "path": "vigil/scorer.py",
+     "line": 12,
+     "end_line": 41,
+     "label": "score"
+    }
+   ]
+  },
+  {
+   "id": "claude",
+   "type": "cloud",
+   "label": "Claude writes",
+   "sublabel": "sees rules and quotes only",
+   "stage": 3,
+   "row": 0,
+   "sources": [
+    {
+     "path": "vigil/llm.py",
+     "line": 31,
+     "end_line": 53,
+     "label": "explain"
+    },
+    {
+     "path": "vigil/llm.py",
+     "line": 139,
+     "end_line": 163,
+     "label": "explain_proposal"
+    }
+   ]
+  },
+  {
+   "id": "template",
+   "type": "backend",
+   "label": "Template text",
+   "sublabel": "fallback and control",
+   "stage": 3,
+   "row": 2,
+   "sources": [
+    {
+     "path": "vigil/llm.py",
+     "line": 16,
+     "end_line": 21,
+     "label": "template_explanation"
+    }
+   ]
+  },
+  {
+   "id": "jev",
+   "type": "security",
+   "label": "Jev judgments",
+   "sublabel": "no guilt implied, complete, clear",
+   "stage": 4,
+   "row": 2,
+   "sources": [
+    {
+     "path": "vigil/explain_eval.py",
+     "line": 115,
+     "end_line": 127,
+     "label": "JevEval metric"
+    },
+    {
+     "path": "vigil/explain_eval.py",
+     "line": 35,
+     "end_line": 52,
+     "label": "questions"
+    }
+   ]
+  },
+  {
+   "id": "numbers",
+   "type": "security",
+   "label": "Number check",
+   "sublabel": "exact match, in code",
+   "stage": 4,
+   "row": 0,
+   "sources": [
+    {
+     "path": "vigil/explain_eval.py",
+     "line": 83,
+     "end_line": 87,
+     "label": "number_check"
+    }
+   ]
+  }
+ ],
+ "flows": [
+  {
+   "id": "f1",
+   "from": "docs",
+   "to": "extract",
+   "label": "OCR text",
+   "variant": "security"
+  },
+  {
+   "id": "f2",
+   "from": "docs",
+   "to": "screen",
+   "label": "same text",
+   "variant": "security"
+  },
+  {
+   "id": "f3",
+   "from": "extract",
+   "to": "score",
+   "label": "features, lines",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f4",
+   "from": "screen",
+   "to": "score",
+   "label": "security flag",
+   "variant": "security"
+  },
+  {
+   "id": "f5",
+   "from": "score",
+   "to": "claude",
+   "label": "rules + quotes",
+   "variant": "emphasis"
+  },
+  {
+   "id": "f6",
+   "from": "score",
+   "to": "template",
+   "label": "rules + quotes"
+  },
+  {
+   "id": "f7",
+   "from": "claude",
+   "to": "jev",
+   "label": "explanation",
+   "variant": "dashed"
+  },
+  {
+   "id": "f8",
+   "from": "template",
+   "to": "jev",
+   "label": "control",
+   "variant": "dashed"
+  },
+  {
+   "id": "f9",
+   "from": "claude",
+   "to": "numbers",
+   "label": "numbers used",
+   "variant": "dashed"
+  }
+ ],
+ "cards": [
+  {
+   "dot": "rose",
+   "title": "Trust boundaries",
+   "items": [
+    "Claim text is data: extraction is regex, and instruction-like text only raises a flag for a person",
+    "Claude never reads a claim file; it gets fired rules and quoted lines",
+    "Claude's quotes must appear word for word and its numbers must be in the record, or the template is shown"
+   ]
+  },
+  {
+   "dot": "violet",
+   "title": "Weekly grading",
+   "items": [
+    "Jev answers judgment questions with calibrated probabilities; code sets the bars",
+    "Exact number matching stays in code: Jev does not count or match numbers reliably",
+    "Gate 1 bar: mean 0.85 and 90% passing; templates are graded as the control"
+   ]
+  }
+ ]
+}
