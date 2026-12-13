@@ -51,3 +51,66 @@ def explain(result: dict) -> dict:
         return {"text": base, "source": "template (model output failed the quote check)"}
     except Exception as e:
         return {"text": base, "source": f"template (model unavailable: {type(e).__name__})"}
+
+
+# ---------------------------------------------------------------- self-healing explanations
+
+def _plain_cond(node) -> str:
+    if node is None:
+        return "(none)"
+    if "all" in node:
+        return " AND ".join(_plain_cond(n) for n in node["all"])
+    if "any" in node:
+        return "(" + " OR ".join(_plain_cond(n) for n in node["any"]) + ")"
+    return f"{node['feature']} {node['op']} {node['value']}"
+
+
+def template_healing(p: dict) -> str:
+    h = p.get("healing") or {}
+    t, c, e = h.get("trigger", {}), h.get("change", {}), h.get("expected", {})
+    why = t.get("summary", "")
+    if c.get("kind") == "retire":
+        what = f"Retire {c.get('rule_id')}."
+    elif c.get("kind") == "new_rule":
+        what = f"Add a rule: {_plain_cond(c.get('after'))}."
+    else:
+        what = f"Change {c.get('rule_id')} from [{_plain_cond(c.get('before'))}] to [{_plain_cond(c.get('after'))}]."
+    eff = (f"Expected effect on the backtest: precision {e.get('precision_points', 0):+} points "
+           f"({e.get('precision_relative_pct')}% relative), recall {e.get('recall_points', 0):+} points, "
+           f"referrals {e.get('referrals_change_pct')}%.")
+    return f"Why: {why} What changes: {what} {eff}"
+
+
+def _numbers(s: str) -> set[str]:
+    return {n.lstrip("+-").rstrip(".").rstrip("0").rstrip(".") or "0" for n in re.findall(r"[-+]?\d+(?:\.\d+)?", s)}
+
+
+def explain_proposal(p: dict) -> dict:
+    """Plain-language account of a self-healing change. Every number in Claude's
+    answer must appear in the proposal record, or the template is used."""
+    base = template_healing(p)
+    key = os.environ.get("ANTHROPIC_API_KEY")
+    if not key:
+        return {"text": base, "source": "template"}
+    import json as _json
+    record = _json.dumps({"rationale": p.get("rationale"), "healing": p.get("healing"),
+                          "backtest_before": p.get("backtest_before"), "backtest_after": p.get("backtest_after"),
+                          "expected_live_precision_before": p.get("expected_live_before"),
+                          "expected_live_precision_after": p.get("expected_live_after"),
+                          "net_benefit": p.get("net_benefit")}, default=str)
+    prompt = ("Explain this proposed fraud-rule change to a fraud analyst and a model-risk reviewer in at most "
+              "five short sentences: what went wrong, what the change is, what it is expected to improve and by "
+              "how much, and what it could cost. Use only numbers that appear in the record, written the same "
+              "way. Do not invent facts. Record:\n" + record)
+    try:
+        import anthropic
+        msg = anthropic.Anthropic(api_key=key).messages.create(
+            model=MODEL, max_tokens=350, messages=[{"role": "user", "content": prompt}])
+        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
+        allowed = _numbers(record) | _numbers(base)
+        bad = [n for n in _numbers(text) if n not in allowed]
+        if text and not bad:
+            return {"text": text, "source": f"claude:{MODEL}"}
+        return {"text": base, "source": "template (model output used numbers not in the record)", "rejected_numbers": bad[:5]}
+    except Exception as e:
+        return {"text": base, "source": f"template (model unavailable: {type(e).__name__})"}

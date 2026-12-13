@@ -13,6 +13,8 @@ import argparse
 import json
 import random
 import statistics
+import time
+from collections import Counter
 from collections import defaultdict
 from pathlib import Path
 
@@ -92,6 +94,8 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
     nightly_notes = []
     delivered = []
     held: list[dict] = []
+    scoring_ms: list[float] = []
+    nightly_ops: list[dict] = []
 
     for day in range(90):
         # ---- morning: analyst decides last night's proposals
@@ -139,7 +143,9 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
         refs = 0
         for cid in by_day[day]:
             f, ev = F[cid]
+            t0 = time.perf_counter()
             res = score(f, ev, pack)
+            scoring_ms.append(round((time.perf_counter() - t0) * 1000, 3))
             scored_log[cid] = {"day": day, "score": res["score"], "refer": res["refer"],
                                "pack": pack.version, "rules": [x["rule_id"] for x in res["fired"]]}
             for x in res["fired"]:
@@ -172,7 +178,13 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
             dev = [ex(cid, truth[cid]["is_fraud"], "golden") for cid in dev_ids if C[cid]["day"] <= day]
             pop_ids = [cid for cid, s in scored_log.items() if s["day"] > day - 30]
             population = [(F[cid][0], {"age_band": C[cid]["age_band"], "region": C[cid]["region"]}) for cid in pop_ids]
+            t0 = time.perf_counter()
             out = nightly_run(pack, window, dev, population, rejected)
+            nightly_ops.append({"day": day, "ms": round((time.perf_counter() - t0) * 1000, 1),
+                                "labelled": len(window), "drafted": out.get("drafted", 0),
+                                "proposals": len(out["proposals"]),
+                                "dropped": dict(Counter(d["dropped_because"].split(" (")[0].split(" to ")[0]
+                                                        for d in out["dropped"]))})
             held_keys = {_key(h) for h in held}
             out["proposals"] = [p for p in out["proposals"] if _key(p) not in held_keys][: max(0, 3 - len(held))]
             nightly_notes.append({"day": day, "labelled": len(window), "dev": len(dev),
@@ -229,6 +241,7 @@ def run(data: Path, pack_path: Path, seed: int = 11, live_log=None, human_from_d
         "packs": packs, "proposals": proposals_log, "receipts": receipts,
         "drift_alerts": drift_alerts, "daily": daily, "nightly_notes": nightly_notes,
         "outcomes": list({o["claim_id"]: o for o in delivered}.values()),
+        "ops": {"scoring_ms": scoring_ms, "nightly": nightly_ops},
         "sealed_eval_final": ev_final, "sealed_eval_v1": ev_v1,
     }
 

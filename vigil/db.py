@@ -104,6 +104,7 @@ proposals = Table("proposals", md,
     Column("decided_by", String),
     Column("reason", Text),
     Column("published_version", Integer),
+    Column("healing", JSON),
     Column("created_at", DateTime(timezone=True), default=now),
     Column("decided_at", DateTime(timezone=True)))
 
@@ -187,3 +188,9 @@ def engine(url: str | None = None):
 
 def init(eng):
     md.create_all(eng)
+    # additive migration for databases created before the healing column existed
+    from sqlalchemy import inspect, text
+    cols = {c["name"] for c in inspect(eng).get_columns("proposals")}
+    if "healing" not in cols:
+        with eng.begin() as conn:
+            conn.execute(text("ALTER TABLE proposals ADD COLUMN healing JSON"))

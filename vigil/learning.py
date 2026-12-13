@@ -422,6 +422,59 @@ def nightly_run(pack: RulePack, labelled: list[Example], golden_dev: list[Exampl
         if unstable:
             dropped.append({**ch, "dropped_because": "gain does not hold on both halves of the backtest set"})
             continue
+        # ---- the self-healing record: why, what changed, what it should do
+        by_id = {e.claim_id: e for e in bt_set}
+        moved = {"cleared_referrals_removed": [], "fraud_cases_lost": [], "fraud_cases_caught": [],
+                 "new_false_referrals": []}
+        for cid in sorted(effect):
+            e = by_id[cid]
+            now_ref = score(e.features, e.evidence, new)["refer"]
+            k = ("fraud_cases_caught" if e.y else "new_false_referrals") if now_ref else \
+                ("fraud_cases_lost" if e.y else "cleared_referrals_removed")
+            moved[k].append(cid)
+        if ch["kind"] == "new_rule":
+            trigger = {"type": "missed_fraud", "summary": (
+                f"{ch['support']['misses_caught']} confirmed fraud cases were not referred by the live pack, "
+                f"and they share the same signal."), **ch["support"]}
+        else:
+            r = pack.rule(ch["rule_id"])
+            fired = [e for e in labelled if holds(r["when"], e.features)]
+            conf = sum(e.y for e in fired)
+            trigger = {"type": "false_referrals" if ch["kind"] != "retire" else "redundant_rule",
+                       "rule_id": ch["rule_id"], "rule_name": r["name"], "referred_with_outcome": len(fired),
+                       "confirmed": conf, "cleared": len(fired) - conf,
+                       "rule_precision": round(conf / len(fired), 4) if fired else None,
+                       "summary": (f"{r['id']} ({r['name']}) referred {len(fired)} claims with known outcomes; "
+                                   f"{len(fired) - conf} were cleared by investigators.")}
+        def pts(a, b):
+            return round(100 * (a - b), 1)
+        def rel(a, b):
+            return round(100 * (a - b) / b, 1) if b else None
+        expected = {
+            "precision_points": pts(bt.precision, base.precision), "precision_relative_pct": rel(bt.precision, base.precision),
+            "recall_points": pts(bt.recall, base.recall), "recall_relative_pct": rel(bt.recall, base.recall),
+            "referrals_change_pct": rel(bt.referrals, base.referrals),
+            "dev_decoy_rate_points": pts(bt_dev.decoy_rate, base_dev.decoy_rate),
+            "dev_recall_points": pts(bt_dev.recall, base_dev.recall),
+        }
+        guardrails = [
+            {"check": "No protected fields in the rule", "passed": True},
+            {"check": "Gain holds on both halves of the backtest set", "passed": True},
+            {"check": "Golden dev recall falls no more than 2 points", "passed": bt_dev.recall >= base_dev.recall - MAX_TRADE_RECALL_LOSS,
+             "detail": f"{base_dev.recall:.0%} to {bt_dev.recall:.0%}"},
+            {"check": "Decoy rate stays at or under 2% or today's level", "passed": bt_dev.decoy_rate <= max(DECOY_CAP, base_dev.decoy_rate),
+             "detail": f"{base_dev.decoy_rate:.0%} to {bt_dev.decoy_rate:.0%}"},
+            {"check": "No new significant flag-rate gap across age band or region",
+             "passed": not (bt.fairness_ratio > FAIR_RATIO and bt.fairness_significant and bt.fairness_ratio > base.fairness_ratio),
+             "detail": f"ratio {bt.fairness_ratio}, significant: {bt.fairness_significant}"},
+        ]
+        if ch["kind"] in ("tighten", "threshold"):
+            guardrails.append({"check": "Rule can still fire on recent claims", "passed": True})
+        healing = {"trigger": trigger, "change": {"rule_id": ch.get("rule_id"), "kind": ch["kind"],
+                   "before": pack.rule(ch["rule_id"])["when"] if ch.get("rule_id") and pack.rule(ch["rule_id"]) else None,
+                   "after": ch["when"] if ch["kind"] != "retire" else None},
+                   "expected": expected, "examples": {k: v[:6] for k, v in moved.items()},
+                   "counts": {k: len(v) for k, v in moved.items()}, "guardrails": guardrails}
         reasons = []
         if bt_dev.decoy_rate > max(DECOY_CAP, base_dev.decoy_rate):
             reasons.append(f"decoy rate {bt_dev.decoy_rate:.0%} on dev golden")
@@ -436,7 +489,7 @@ def nightly_run(pack: RulePack, labelled: list[Example], golden_dev: list[Exampl
                  "trade": {"fraud_cases_change": tp_a - tp_b, "false_referrals_change": fp_a - fp_b,
                            "fraud_cost_weight": FRAUD_COST}, "backtest_before": base.as_dict(),
                  "backtest_after": bt.as_dict(), "dev_before": base_dev.as_dict(),
-                 "dev_after": bt_dev.as_dict(), "signature": sig}
+                 "dev_after": bt_dev.as_dict(), "signature": sig, "healing": healing}
         if reasons:
             dropped.append({**entry, "dropped_because": "; ".join(reasons)})
             continue
@@ -455,7 +508,7 @@ def nightly_run(pack: RulePack, labelled: list[Example], golden_dev: list[Exampl
         proposals.append(e)
         if len(proposals) >= MAX_PROPOSALS:
             break
-    return {"proposals": proposals, "dropped": dropped, "baseline": base.as_dict()}
+    return {"proposals": proposals, "dropped": dropped, "baseline": base.as_dict(), "drafted": len(seen)}
 
 
 def _cond_text(c: dict) -> str:

@@ -234,6 +234,7 @@ class Agent:
                     expected_live_before=p.get("expected_live_precision_before"),
                     expected_live_after=p.get("expected_live_precision_after"),
                     net_benefit=p.get("net_benefit"), signature=p.get("signature"),
+                    healing=json.loads(json.dumps(p.get("healing"), default=str)) if p.get("healing") else None,
                     pack_version=pack_version, status=status, proposed_day=day, **extra)
 
     # ------------------------------------------------------------ publish: the only writer of rules
@@ -429,7 +430,8 @@ class Agent:
             conn.execute(insert(daily_metrics), res["daily"])
             if res["drift_alerts"]:
                 conn.execute(insert(drift_alerts), res["drift_alerts"])
-            conn.execute(delete(kv).where(kv.c.key.in_(["replay_summary", "sealed_eval"])))
+            conn.execute(delete(kv).where(kv.c.key.in_(["replay_summary", "sealed_eval", "replay_ops"])))
+            conn.execute(insert(kv).values(key="replay_ops", value=res["ops"]))
             conn.execute(insert(kv).values(key="replay_summary", value=json.loads(json.dumps(
                 {**full["summary"], "stored_history_live_pack": res["summary"]["final_pack_version"],
                  "human_from_day": HUMAN_FROM_DAY}, default=str))))

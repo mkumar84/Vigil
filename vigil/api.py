@@ -8,7 +8,7 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func, desc
+from sqlalchemy import select, func, desc, delete, insert
 
 from . import db
 from .agent import Agent
@@ -155,13 +155,27 @@ def get_claim(claim_id: str):
     return c
 
 
+def _llm_stat(source: str):
+    with eng.begin() as conn:
+        cur = conn.execute(select(kv.c.value).where(kv.c.key == "llm_stats")).scalar() or {"calls": 0, "by_source": {}}
+        cur["calls"] = cur.get("calls", 0) + 1
+        k = source.split(" (")[0]
+        cur.setdefault("by_source", {})[k] = cur["by_source"].get(k, 0) + 1
+        if "failed" in source or "unavailable" in source:
+            cur["fallbacks"] = cur.get("fallbacks", 0) + 1
+        conn.execute(delete(kv).where(kv.c.key == "llm_stats"))
+        conn.execute(insert(kv).values(key="llm_stats", value=cur))
+
+
 @app.get("/claims/{claim_id}/explain")
 def explain_claim(claim_id: str):
     from .llm import explain
     s = one(select(scores).where(scores.c.claim_id == claim_id).order_by(desc(scores.c.score_id)))
     if not s:
         raise HTTPException(404)
-    return explain({"score": s["score"], "refer": s["refer"], "fired": s["fired"] or []})
+    out = explain({"score": s["score"], "refer": s["refer"], "fired": s["fired"] or []})
+    _llm_stat(out["source"])
+    return out
 
 
 @app.get("/claims/{claim_id}/score")
@@ -203,6 +217,19 @@ def get_proposal(pid: str):
     if not p:
         raise HTTPException(404)
     return p
+
+
+@app.get("/proposals/{pid}/explain")
+def explain_proposal(pid: str):
+    """The self-healing record (why, what changed, expected effect, guardrails, examples)
+    plus a plain-language account."""
+    from .llm import explain_proposal as ex
+    p = one(select(proposals).where(proposals.c.proposal_id == pid))
+    if not p:
+        raise HTTPException(404)
+    out = ex(p)
+    _llm_stat(out["source"])
+    return {"proposal_id": pid, "status": p["status"], "healing": p.get("healing"), "explanation": out}
 
 
 class Decision(BaseModel):
@@ -265,6 +292,21 @@ def rollback(version: int, r: Rollback, x_vigil_key: Optional[str] = Header(None
         return agent.rollback(version, actor, r.reason)
     except KeyError:
         raise HTTPException(404)
+
+
+# ------------------------------------------------------------------ metrics
+@app.get("/metrics/business")
+def metrics_business():
+    from .insights import business
+    with eng.begin() as conn:
+        return business(conn)
+
+
+@app.get("/metrics/agent")
+def metrics_agent():
+    from .insights import agent_health
+    with eng.begin() as conn:
+        return agent_health(conn)
 
 
 # ------------------------------------------------------------------ oversight
