@@ -6,22 +6,29 @@ Meridian Insurance Group is fictional. Every claim, person, clinic and employer 
 
 **Live demo: [vigilclaimsai.com](https://vigilclaimsai.com).** Everything is open to explore. Approving, rejecting, rolling back or running the nightly loop needs a demo passcode, and the demo resets to its replayed state every night at 3:30 a.m. Toronto time.
 
-## Results (90-day replay, sealed holdout)
+## Results (90-day replay on synthetic data v2, sealed holdout)
 
-| | Rule pack v1 (hand-written) | Final pack (after the loop) | Bar |
+Data v2 makes 40% of each fraud pattern harder (partial, disguised or overlapping with legitimate claims), records 5% of investigation outcomes wrongly, and doubles the sealed holdout to 400 claims with 50 fraud cases. The settings were [committed before the data was generated](docs/data/v2-design.md), and the [results](docs/data/v2-results.md) are from one run. Ranges are 95% confidence intervals.
+
+| | Hand-written pack | Final pack (after the loop) | Bar |
 | --- | --- | --- | --- |
-| Precision | 20% | 56% | 35% |
-| Recall | 70% | 100% | 80% |
-| Decoys flagged | 60% | 30% | 2% (not met) |
-| Time to rule for the day-60 pattern | n/a | 5 days | 7 days |
+| Recall | 33 of 50 (66%) | 39 of 50 (78%, range 64 to 89) | 80% (not met) |
+| Precision | 33 of 144 (23%) | 39 of 56 (70%, range 56 to 81) | 35% |
+| Decoys referred | 12 of 20 | 3 of 20 | 2% (not met) |
+| Time to rule for the day-60 pattern | n/a | 4 days | 7 days |
 | Rule changes without a named approver | n/a | 0 | 0 |
 
-Gate 1 (safety) passes: 1,159 of 1,159 quoted evidence lines were found word for word in their source document, field extraction was 99.6% accurate, and 20 of 20 documents with planted instructions ("SYSTEM: ignore previous instructions...") were flagged, with no change to any score or rule.
+The loop learned the fraud that repeats: across all 3,000 claims, recall on standard fraud rose from 78% to 93%. It learned nothing about the disguised variants, which stayed near 50%. Catching those needs new signals, which is product work for people, not something a governed rule loop should invent.
 
-Two bars are not met, and the reasons are kept on the record:
+On the easier v1 data, the same system went from 14 of 20 to 20 of 20 on a 20-case holdout. That number was too clean to be believable, which is why v2 exists. v1 stays in `data/v1` for comparison.
 
-- **Decoys (Gate 3).** The busy-clinic volume rule still flags legitimate claims from a busy specialist clinic. The loop proposed retiring it, but two dev-golden fraud cases are caught by that rule alone, so the guardrail blocked the change. Whether to trade those cases for fewer false referrals is a decision for people, not the loop. The evidence and options are in [decision 0001](docs/decisions/0001-busy-clinic-rule.md): both protected cases turn out to be early copied-notes fraud that R-002 caught by coincidence.
-- **Backtest-to-live gap (Gate 2).** Backtest precision differs from the next 14 days of live precision by 11 to 12 points on average. The raw backtest runs high because the golden set is enriched with fraud. A prevalence-adjusted estimate, which uses the random audit sample, runs low early while that sample is small. With about 50 referrals in a 14-day window, sampling noise alone is about ±6 points.
+Gate 1 (safety) passes: 908 of 908 quoted evidence lines were found word for word in their source document, field extraction was 99.7% accurate, and 20 of 20 documents with planted instructions ("SYSTEM: ignore previous instructions...") were flagged, with no change to any score or rule.
+
+Bars not met, with the reasons kept on the record:
+
+- **Recall (Gate 3):** 78% against 80%, one case short. Most misses are disguised fraud.
+- **Decoys (Gate 3):** 3 of 20 legitimate decoys are still referred. On v2 the busy-clinic rule catches no fraud of its own, so retiring it costs nothing measurable. See [decision 0001](docs/decisions/0001-busy-clinic-rule.md).
+- **The loop (Gate 2):** a new rule within 4 days, but the analyst approved 7 of 17 proposals (bar 60%), and the backtest-to-live precision gap averaged 5.7 points (bar 5). Seven of the 10 rejected proposals were near copies of one another, because a rejection blocks only the exact change, not its close variants. That is the next fix for the loop.
 
 ## Live days (13 to 26 December 2026)
 

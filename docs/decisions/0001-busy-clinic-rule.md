@@ -49,3 +49,9 @@ The next real gain is the seasonal-layoff decoy: R-001 flags 6 of 20. A layoff-n
 ## Reproduce
 
 `python3 scripts/decoy_options.py` from the repo root prints every figure above.
+
+## Update, 13 December 2026: on data v2
+
+On the harder v2 data the trade-off goes away. After the loop narrowed it, R-002 catches no fraud case that another rule doesn't also catch: none in the dev set, none in the sealed holdout, none across all 3,000 claims. Retiring it, or keeping it at weight 0.3, removes one decoy referral on the holdout (3 of 20 down to 2 of 20) and 35 false referrals across all claims. Holdout precision rises from 70% to 74% with no change in recall.
+
+The recommendation is the same, and now it needs no override of the recall guardrail: keep R-002 at weight 0.3, so a busy clinic still shows as context when another rule fires. On v2, 2 of 20 decoys are still referred: a seasonal-layoff claim and a vacation-payout claim, not the busy clinic.
