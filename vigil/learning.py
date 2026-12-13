@@ -433,7 +433,7 @@ def nightly_run(pack: RulePack, labelled: list[Example], golden_dev: list[Exampl
                  "expected_live_precision_before": expected_live_precision(pack, golden_dev, prevalence),
                  "expected_live_precision_after": expected_live_precision(new, golden_dev, prevalence),
                  "prevalence_estimate": round(prevalence, 4) if prevalence is not None else None,
-                 "trade": {"false_referrals_removed": fp_b - fp_a, "fraud_cases_lost": tp_b - tp_a,
+                 "trade": {"fraud_cases_change": tp_a - tp_b, "false_referrals_change": fp_a - fp_b,
                            "fraud_cost_weight": FRAUD_COST}, "backtest_before": base.as_dict(),
                  "backtest_after": bt.as_dict(), "dev_before": base_dev.as_dict(),
                  "dev_after": bt_dev.as_dict(), "signature": sig}
