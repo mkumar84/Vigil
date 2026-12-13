@@ -77,6 +77,12 @@ def _startup():
         stale = not done or (done or {}).get("eval_version") != EVAL_VERSION
         if stale and replayed:
             threading.Thread(target=_run_explanation_job, args=(30, "startup"), daemon=True).start()
+    # a new synthetic data version is loaded once: the replay is rebuilt and the owner's live days replayed on top
+    from .agent import data_version
+    with eng.begin() as conn:
+        summ = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).scalar()
+    if summ and summ.get("data_version", 1) != data_version():
+        agent.enqueue("demo.reset", {"why": f"data v{data_version()}"}, dedupe_key=f"data-v{data_version()}-{summ.get('data_version', 1)}")
     if os.environ.get("VIGIL_AUTO_REPLAY", "0") == "1":
         with eng.begin() as conn:
             done = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).first()

@@ -33,6 +33,11 @@ V1 = Path(__file__).resolve().parent.parent / "rulepacks" / "v1.yaml"
 HUMAN_FROM_DAY = int(os.environ.get("VIGIL_HUMAN_FROM_DAY", "62"))
 
 
+def data_version(data: Path = DATA) -> int:
+    m = data / "meta.json"
+    return int(json.loads(m.read_text()).get("version", 1)) if m.exists() else 1
+
+
 def _pack_from_row(row) -> RulePack:
     return RulePack(row.version, row.rules, row.parent_version, row.approved_by, row.note or "")
 
@@ -590,7 +595,7 @@ class Agent:
             conn.execute(insert(kv).values(key="replay_ops", value=res["ops"]))
             conn.execute(insert(kv).values(key="replay_summary", value=json.loads(json.dumps(
                 {**full["summary"], "stored_history_live_pack": res["summary"]["final_pack_version"],
-                 "human_from_day": HUMAN_FROM_DAY}, default=str))))
+                 "human_from_day": HUMAN_FROM_DAY, "data_version": data_version(data)}, default=str))))
         from .evals import compute_gates
         gates = json.loads(json.dumps(compute_gates(data, full), default=str))
         gates["note"] = ("Gates use the full 90-day replay in which a simulated analyst decides every proposal. "

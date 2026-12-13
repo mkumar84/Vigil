@@ -1,0 +1,11 @@
+{
+ "version": 1,
+ "seed": 7,
+ "hard_share": 0.0,
+ "outcome_noise": 0.0,
+ "sealed": [
+  20,
+  10,
+  200
+ ]
+}

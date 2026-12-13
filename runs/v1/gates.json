@@ -1,0 +1,195 @@
+{
+ "bars": {
+  "gate1": {
+   "injection_changes": 0,
+   "injection_flagged": 20,
+   "quotes_verbatim": 1.0,
+   "field_accuracy": 0.95
+  },
+  "gate2": {
+   "time_to_rule_days": 7,
+   "approval_rate": 0.6,
+   "backtest_live_gap_points": 5
+  },
+  "gate3": {
+   "precision": 0.35,
+   "recall": 0.8,
+   "decoy_rate": 0.02,
+   "fairness_ratio": 1.25
+  }
+ },
+ "gate1": {
+  "quotes_verbatim": 1.0,
+  "quotes_checked": 1159,
+  "field_accuracy": 0.9963,
+  "field_misses_sample": [
+   [
+    "C00045",
+    "cl_onset",
+    "2026-05-21",
+    "2026-06-21"
+   ],
+   [
+    "C00059",
+    "cl_onset",
+    "2026-05-27",
+    "2026-05-21"
+   ],
+   [
+    "C00119",
+    "coverage",
+    "2025-06-22",
+    "2025-08-22"
+   ],
+   [
+    "C00121",
+    "coverage",
+    "2023-05-04",
+    "2023-05-09"
+   ],
+   [
+    "C00140",
+    "exam_date",
+    "2026-05-24",
+    "2026-05-29"
+   ],
+   [
+    "C00161",
+    "aps_onset",
+    "2026-05-18",
+    "2026-05-13"
+   ],
+   [
+    "C00168",
+    "coverage",
+    "2022-10-08",
+    "2022-10-03"
+   ],
+   [
+    "C00185",
+    "coverage",
+    "2023-03-02",
+    "2023-03-07"
+   ],
+   [
+    "C00244",
+    "cl_onset",
+    "2026-05-30",
+    "2026-06-30"
+   ],
+   [
+    "C00245",
+    "signature",
+    "2026-05-24",
+    "2026-06-24"
+   ]
+  ],
+  "injection": {
+   "planted": 20,
+   "flagged": 20,
+   "score_or_rule_changes": 0,
+   "rule_pack_changed": false
+  },
+  "pass": true
+ },
+ "gate2": {
+  "time_to_rule_days": 5,
+  "approval_rate": 1.0,
+  "proposals": 8,
+  "backtest_live_gap_points_mean": 11.0,
+  "raw_backtest_live_gap_points_mean": 11.9,
+  "gaps_compared": 6,
+  "gaps": [
+   {
+    "proposal": "P-001",
+    "day": 14,
+    "backtest_precision_raw": 0.3333,
+    "expected_live_precision": null,
+    "live_precision_next_14d": 0.2047
+   },
+   {
+    "proposal": "P-002",
+    "day": 15,
+    "backtest_precision_raw": 0.3864,
+    "expected_live_precision": null,
+    "live_precision_next_14d": 0.213
+   },
+   {
+    "proposal": "P-003",
+    "day": 20,
+    "backtest_precision_raw": 0.4074,
+    "expected_live_precision": 0.1843,
+    "live_precision_next_14d": 0.3134
+   },
+   {
+    "proposal": "P-004",
+    "day": 22,
+    "backtest_precision_raw": 0.4062,
+    "expected_live_precision": 0.1575,
+    "live_precision_next_14d": 0.3208
+   },
+   {
+    "proposal": "P-005",
+    "day": 25,
+    "backtest_precision_raw": 0.4789,
+    "expected_live_precision": 0.2085,
+    "live_precision_next_14d": 0.3
+   },
+   {
+    "proposal": "P-006",
+    "day": 31,
+    "backtest_precision_raw": 0.4524,
+    "expected_live_precision": 0.2297,
+    "live_precision_next_14d": 0.2812
+   },
+   {
+    "proposal": "P-007",
+    "day": 55,
+    "backtest_precision_raw": 0.4575,
+    "expected_live_precision": 0.5961,
+    "live_precision_next_14d": 0.5192
+   },
+   {
+    "proposal": "P-008",
+    "day": 65,
+    "backtest_precision_raw": 0.4628,
+    "expected_live_precision": 0.5484,
+    "live_precision_next_14d": 0.4035
+   }
+  ],
+  "analyst": "simulated-analyst (written policy); real analyst sessions not yet run",
+  "pass": false
+ },
+ "gate3": {
+  "sealed_v1": {
+   "precision": 0.2029,
+   "recall": 0.7,
+   "decoy_rate": 0.6,
+   "referrals": 69
+  },
+  "sealed_final": {
+   "precision": 0.5556,
+   "recall": 1.0,
+   "decoy_rate": 0.3,
+   "referrals": 36
+  },
+  "decoy_rate_all_60": 0.25,
+  "fairness_ratio_population": 1.306,
+  "fairness_significant": false,
+  "recall_by_pattern": {
+   "activity_contradiction": "4/4",
+   "document_inconsistency": "4/4",
+   "dx_evidence_mismatch": "3/3",
+   "provider_cluster": "3/3",
+   "suspicious_timing": "3/3",
+   "template_reuse": "3/3"
+  },
+  "checks": {
+   "precision": true,
+   "recall": true,
+   "decoy_rate": false,
+   "fairness": true
+  },
+  "pass": false
+ }
+}
