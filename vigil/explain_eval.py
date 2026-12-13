@@ -3,7 +3,8 @@
 Why: the fraud score is explainable by construction (named rules, quoted lines),
 but the plain-language explanations shown to adjudicators and reviewers are
 written by a model. Literal guards already require quotes to be verbatim and
-numbers to come from the record. They cannot tell whether an explanation
+numbers to come from the record (checked in code: Jev is not reliable at exact
+number matching, per TypeSafe's own guidance). They cannot tell whether an explanation
 implies guilt, skips a rule that fired, or hides the cost of a rule change.
 
 How: each explanation becomes a test case (input = the facts Vigil gave the
@@ -26,7 +27,7 @@ os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")   # no usage data lea
 import statistics
 from datetime import datetime, timezone
 
-EVAL_VERSION = "2"        # bump when questions or the input format change; the check re-runs on deploy
+EVAL_VERSION = "3"        # bump when questions or the input format change; the check re-runs on deploy
 THRESHOLD = 0.8          # an explanation passes at 0.8 or above
 GATE_MEAN = 0.85         # Gate 1 bar: mean score across the sample
 GATE_PASS_RATE = 0.90    # Gate 1 bar: share of explanations that pass
@@ -47,7 +48,6 @@ HEALING_QUESTIONS = [
     ("noul", "The output states the expected improvement using figures from the input.", 2.0),
     ("noul", "If the input shows any cost of the change (fraud cases lost, lower recall, more referrals or "
              "more decoys flagged), the output mentions it; if the input shows none, this is true.", 2.0),
-    ("noul", "Every number in the output appears in the input.", 3.0),
     ("score", "How clear is the output for a fraud analyst and a model-risk reviewer?",
      ["Confusing or full of jargon", "Understandable with effort", "Clear in one read"], 1.0),
 ]
@@ -61,6 +61,30 @@ HOW_JEV_HELPS = ("Jev is a decision model, not a writer. It answers each yes/no 
                  "calibrated probabilities; DeepEval turns those into a weighted 0-1 score. No model makes up "
                  "a score, the reason is built from Jev's answers, and the same explanation gets the same "
                  "answer every run.")
+
+
+NUMBER_CHECK = ("Every number in a self-healing explanation must appear in the record exactly as written. "
+                "This is checked in code, not by Jev: TypeSafe documents that Jev does not count or match numbers "
+                "reliably, so exact matching stays deterministic and Jev answers only the judgment questions. "
+                "An explanation that fails the number check fails, whatever its Jev score.")
+
+
+def _nums(text: str) -> list[str]:
+    import re
+    out = []
+    for n in re.findall(r"(?<![A-Za-z_])[-+\u2212]?\d+(?:[.,]\d+)*(?:\.\d+)?", text):
+        n = n.replace("\u2212", "-").replace(",", "").lstrip("+-")
+        if "." in n:
+            n = n.rstrip("0").rstrip(".")
+        out.append(n)
+    return out
+
+
+def number_check(output: str, record: str) -> dict:
+    """Deterministic: every number in the output must appear in the record."""
+    allowed = set(_nums(record))
+    missing = sorted({n for n in _nums(output) if n not in allowed})
+    return {"passed": not missing, "numbers_checked": len(_nums(output)), "not_in_record": missing[:10]}
 
 
 def configured() -> bool:
@@ -84,6 +108,7 @@ def config() -> dict:
             "claim_questions": _qrows(CLAIM_QUESTIONS), "healing_questions": _qrows(HEALING_QUESTIONS),
             "configured": configured(), "eval_version": EVAL_VERSION,
             "input_format": "Readable records with every rate written as a percentage, the same text the writer saw.",
+            "number_check": NUMBER_CHECK,
             "runs": "Offline on a sample: weekly from the nightly timer, or on demand by an admin. Never on the request path."}
 
 
@@ -142,7 +167,13 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
         items.append({"type": "claim", "id": s["claim_id"], "source": ex["source"].split(" (")[0], "text": ex["text"], **r})
     for p in proposal_rows:
         ex = explain_proposal(p)
-        r = _measure(hm, healing_input(p), ex["text"])
+        rec = healing_input(p)
+        r = _measure(hm, rec, ex["text"])
+        nc = number_check(ex["text"], rec)
+        r["number_check"] = nc
+        if not nc["passed"]:
+            r["passed"] = False
+            r["reason"] = (r.get("reason") or "") + f"\nNumber check (code): failed; not in record: {', '.join(nc['not_in_record'])}"
         items.append({"type": "self_healing", "id": p["proposal_id"], "source": ex["source"].split(" (")[0], "text": ex["text"], **r})
 
     def summ(xs):

@@ -161,3 +161,11 @@ def test_explanation_check_scores_claims_and_self_healing(world):
     assert all(0 <= i["score"] <= 1 for i in out["items"]) and out["gate_pass"]
     low = explain_eval.run(rows, [prop], n_claims=3, model=_StubJev.make(0.2))
     assert not low["gate_pass"]
+
+
+def test_number_check_is_exact_and_in_code():
+    from vigil.explain_eval import number_check
+    rec = "Backtest precision: 43% before, 45% after (+2.1 points). Referrals: 88 before, 84 after (-4.5%)."
+    assert number_check("Precision rises from 43% to 45%, referrals 88 to 84.", rec)["passed"]
+    bad = number_check("Precision rises by 2 points to 46%.", rec)
+    assert not bad["passed"] and "46" in bad["not_in_record"]
