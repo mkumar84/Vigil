@@ -62,7 +62,9 @@ Every proposal carries a healing record (`GET /proposals/{id}/explain`):
 The score is explained by its rules, but the words an adjudicator reads are written by a model. The literal guards (verbatim quotes, numbers from the record) can't catch an explanation that implies guilt, skips a fired rule, or hides what a rule change costs. Vigil grades explanations with [JevEval](https://deepeval.com/docs/metrics-jev-eval). Jev, a decision model, answers fixed questions with calibrated probabilities, and DeepEval turns those into a weighted 0–1 score. No model makes up a score, and the same explanation gets the same grade every run.
 
 - Claim explanations, 5 questions: mentions every fired rule; no implied guilt; every statement supported by the input; says what to check next; clarity.
-- Self-healing explanations, 6 questions: what went wrong; the change as recorded; expected improvement with figures from the record; any cost of the change; every number in the record; clarity.
+- Self-healing explanations, 5 questions for Jev: what went wrong; the change as recorded; expected improvement with figures from the record; any cost of the change; clarity. Exact number matching is checked in code instead: TypeSafe documents that Jev doesn't count or match numbers reliably, and an explanation that fails the number check fails outright.
+- The writer (Claude) and the grader (Jev) see the same readable record, with every rate as a percentage.
+- First live run (v3): 38 explanations, average 0.89, 100% passing. Claude averaged 0.88 and the templates 0.90.
 - Bars: each explanation passes at 0.8. Gate 1 needs a mean of 0.85 and 90% of explanations passing. Template explanations are graded as the control.
 - Runs weekly from the nightly timer, or on demand (`POST /evals/explanations` with the admin key). Results are at `GET /evals/explanations` and in Gate 1. It never runs on the request path.
 - Needs `TYPESAFE_API_KEY`. Without it, the check reports "not configured" and Gate 1 shows it as pending. Tests run the full pipeline with a stand-in decision model.
