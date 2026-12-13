@@ -20,13 +20,24 @@ def template_explanation(result: dict) -> str:
     return ("Referred for review. " if result["refer"] else "Below the referral threshold. ") + " ".join(parts)
 
 
+_EDGE = " \t,.;:!?'’‘"
+
+
 def _bad_quotes(text: str, spans: list[str]) -> list[str]:
+    """Quotes that are not word for word in the allowed text. Punctuation at a quote's
+    edges (the comma that ends up inside the marks) is ignored; the words must match exactly."""
     bad = []
     for q in re.findall(r"“([^”]+)”|\"([^\"]+)\"", text):
-        q = q[0] or q[1]
-        if not any(q in s for s in spans):
+        q = (q[0] or q[1]).strip(_EDGE)
+        if q and not any(q in s for s in spans):
             bad.append(q)
     return bad
+
+
+def _plain(text: str) -> str:
+    """Drop markdown headings and bold markers; the console shows plain sentences."""
+    lines = [l for l in text.splitlines() if not l.lstrip().startswith("#")]
+    return re.sub(r"\*\*([^*]+)\*\*", r"\1", " ".join(l.strip() for l in lines if l.strip())).strip()
 
 
 def _quotes_ok(text: str, spans: list[str]) -> bool:
@@ -39,19 +50,22 @@ def explain(result: dict) -> dict:
     if not key or not result["fired"]:
         return {"text": base, "source": "template", "template_text": base}
     spans = [sp["quote"] for f in result["fired"] for sp in f["evidence"]]
+    reasons = [f["reason"] for f in result["fired"]]
     facts = "\n".join(f"- Rule {f['rule_id']} ({f['name']}): {f['reason']}" for f in result["fired"])
     quotes = "\n".join(f"- {q}" for q in spans[:12])
     prompt = (
         "You write two plain sentences for a disability claims adjudicator explaining why a claim was "
-        "flagged. Use only the facts and quoted lines below. If you quote, copy the words exactly inside "
-        "double quotes. Do not speculate about guilt; say what needs checking.\n\n"
+        "flagged. Every statement must come from the facts or quoted lines below: add no medical, "
+        "clinical or fraud knowledge of your own, and no detail that is not written there. If you quote, "
+        "copy the words exactly inside double quotes. Do not speculate about guilt; say what needs "
+        "checking. Plain text only, no headings or formatting.\n\n"
         f"Score: {result['score']} (referral threshold 0.5)\nFacts:\n{facts}\nQuoted lines:\n{quotes}")
     try:
         import anthropic
         msg = anthropic.Anthropic(api_key=key).messages.create(
             model=MODEL, max_tokens=200, messages=[{"role": "user", "content": prompt}])
-        text = "".join(b.text for b in msg.content if getattr(b, "type", "") == "text").strip()
-        bad = _bad_quotes(text, spans) if text else []
+        text = _plain("".join(b.text for b in msg.content if getattr(b, "type", "") == "text"))
+        bad = _bad_quotes(text, spans + reasons) if text else []
         if text and not bad:
             return {"text": text, "source": f"claude:{MODEL}", "template_text": base}
         return {"text": base, "source": "template (model output failed the quote check)", "template_text": base,

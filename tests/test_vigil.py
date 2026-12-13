@@ -209,3 +209,11 @@ def test_compare_pairs_claude_with_template_and_counts_fallbacks():
     assert c["pairs"] == 2 and c["claude_better"] == 1 and c["tie"] == 1
     assert c["fallbacks"] == {"model output failed the quote check": 1}
     assert c["by_question"]["claude"]["Q1"] == 0.75 and c["by_question"]["template"]["Q1"] == 0.5
+
+
+def test_quote_check_ignores_edge_punctuation_but_not_words():
+    from vigil.llm import _bad_quotes, _plain
+    spans = ["Totally unable to perform any work"]
+    assert _bad_quotes('Notes say "Totally unable to perform any work," and more.', spans) == []
+    assert _bad_quotes('Notes say "Totally unable to perform work."', spans) == ["Totally unable to perform work"]
+    assert _plain("# Claim Flagged\n**Score** is 0.7.") == "Score is 0.7."

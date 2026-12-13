@@ -27,7 +27,7 @@ os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")   # no usage data lea
 import statistics
 from datetime import datetime, timezone
 
-EVAL_VERSION = "4"        # bump when questions or the input format change; the check re-runs on deploy
+EVAL_VERSION = "5"        # bump when questions or the input format change; the check re-runs on deploy
 THRESHOLD = 0.8          # an explanation passes at 0.8 or above
 GATE_MEAN = 0.85         # Gate 1 bar: mean score across the sample
 GATE_PASS_RATE = 0.90    # Gate 1 bar: share of explanations that pass
