@@ -85,6 +85,57 @@ def _numbers(s: str) -> set[str]:
     return {n.lstrip("+-").rstrip(".").rstrip("0").rstrip(".") or "0" for n in re.findall(r"[-+]?\d+(?:\.\d+)?", s)}
 
 
+def _pct(x, digits=None):
+    if x is None:
+        return "not available"
+    v = 100 * float(x)
+    if digits is None:
+        digits = 1 if abs(v) < 10 and v != round(v) else 0
+    return f"{v:.{digits}f}%"
+
+
+def proposal_record(p: dict) -> str:
+    """The proposal as plain text with every rate already a percentage, so the
+    writer (Claude) and the grader (Jev) compare like with like."""
+    h = p.get("healing") or {}
+    t, c, e, n = h.get("trigger", {}), h.get("change", {}), h.get("expected", {}), h.get("counts", {})
+    b, a = p.get("backtest_before") or {}, p.get("backtest_after") or {}
+    db, da = p.get("dev_before") or {}, p.get("dev_after") or {}
+    lines = [
+        f"Proposal {p.get('proposal_id', '')}: {c.get('kind', p.get('kind'))} on rule {c.get('rule_id') or 'new rule'}.",
+        f"What went wrong: {t.get('summary', '')}",
+    ]
+    if t.get("rule_precision") is not None:
+        lines.append(f"Share of this rule's referrals confirmed as fraud: {_pct(t['rule_precision'])}.")
+    if c.get("kind") == "retire":
+        lines.append("Change: retire the rule.")
+    else:
+        lines.append(f"Rule before: {_plain_cond(c.get('before'))}.")
+        lines.append(f"Rule after: {_plain_cond(c.get('after'))}.")
+    lines += [
+        f"Backtest precision: {_pct(b.get('precision'))} before, {_pct(a.get('precision'))} after "
+        f"({e.get('precision_points', 0):+} points, {e.get('precision_relative_pct')}% relative).",
+        f"Backtest recall: {_pct(b.get('recall'))} before, {_pct(a.get('recall'))} after ({e.get('recall_points', 0):+} points).",
+        f"Referrals in the backtest: {b.get('referrals')} before, {a.get('referrals')} after ({e.get('referrals_change_pct')}%).",
+        f"Golden dev set: recall {_pct(db.get('recall'))} before, {_pct(da.get('recall'))} after; "
+        f"decoys flagged {_pct(db.get('decoy_rate'))} before, {_pct(da.get('decoy_rate'))} after.",
+    ]
+    if p.get("expected_live_before") is not None or p.get("expected_live_precision_before") is not None:
+        elb = p.get("expected_live_before", p.get("expected_live_precision_before"))
+        ela = p.get("expected_live_after", p.get("expected_live_precision_after"))
+        prev = p.get("prevalence_estimate", e.get("prevalence_estimate"))
+        lines.append(f"Expected live precision: {_pct(elb)} before, {_pct(ela)} after"
+                     + (f", at an estimated fraud rate of {_pct(prev)}." if prev is not None else "."))
+    lines.append(f"Claims affected: {n.get('cleared_referrals_removed', 0)} cleared referrals removed, "
+                 f"{n.get('fraud_cases_lost', 0)} fraud cases lost, {n.get('fraud_cases_caught', 0)} fraud cases newly caught, "
+                 f"{n.get('new_false_referrals', 0)} new false referrals.")
+    if p.get("net_benefit") is not None:
+        lines.append(f"Net benefit: {p['net_benefit']:g} (one missed fraud case counts as 10 false referrals).")
+    failed = [g["check"] for g in h.get("guardrails", []) if not g.get("passed")]
+    lines.append("Guardrails: all passed." if not failed else "Guardrails failed: " + "; ".join(failed) + ".")
+    return "\n".join(lines)
+
+
 def explain_proposal(p: dict) -> dict:
     """Plain-language account of a self-healing change. Every number in Claude's
     answer must appear in the proposal record, or the template is used."""
@@ -92,16 +143,12 @@ def explain_proposal(p: dict) -> dict:
     key = os.environ.get("ANTHROPIC_API_KEY")
     if not key:
         return {"text": base, "source": "template"}
-    import json as _json
-    record = _json.dumps({"rationale": p.get("rationale"), "healing": p.get("healing"),
-                          "backtest_before": p.get("backtest_before"), "backtest_after": p.get("backtest_after"),
-                          "expected_live_precision_before": p.get("expected_live_before"),
-                          "expected_live_precision_after": p.get("expected_live_after"),
-                          "net_benefit": p.get("net_benefit")}, default=str)
+    record = proposal_record(p)
     prompt = ("Explain this proposed fraud-rule change to a fraud analyst and a model-risk reviewer in at most "
               "five short sentences: what went wrong, what the change is, what it is expected to improve and by "
-              "how much, and what it could cost. Use only numbers that appear in the record, written the same "
-              "way. Do not invent facts. Record:\n" + record)
+              "how much, and what it could cost. Copy every number exactly as it is written in the record, "
+              "percent signs included; do not convert, round or derive new numbers. Do not invent facts. "
+              "Record:\n" + record)
     try:
         import anthropic
         msg = anthropic.Anthropic(api_key=key).messages.create(

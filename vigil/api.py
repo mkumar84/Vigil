@@ -54,12 +54,13 @@ def _startup():
     if os.environ.get("VIGIL_WORKER", "1") == "1":
         threading.Thread(target=agent.loop, args=(_stop,), daemon=True).start()
     # first explanation check runs as soon as a TypeSafe key is present, then weekly from the nightly run
-    from .explain_eval import configured
+    from .explain_eval import configured, EVAL_VERSION
     if configured():
         with eng.begin() as conn:
-            done = conn.execute(select(kv.c.value).where(kv.c.key == "explanation_eval")).first()
+            done = conn.execute(select(kv.c.value).where(kv.c.key == "explanation_eval")).scalar()
             replayed = conn.execute(select(kv.c.value).where(kv.c.key == "replay_summary")).first()
-        if not done and replayed:
+        stale = not done or (done or {}).get("eval_version") != EVAL_VERSION
+        if stale and replayed:
             threading.Thread(target=_run_explanation_job, args=(30, "startup"), daemon=True).start()
     if os.environ.get("VIGIL_AUTO_REPLAY", "0") == "1":
         with eng.begin() as conn:

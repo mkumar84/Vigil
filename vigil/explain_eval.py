@@ -26,6 +26,7 @@ os.environ.setdefault("DEEPEVAL_TELEMETRY_OPT_OUT", "YES")   # no usage data lea
 import statistics
 from datetime import datetime, timezone
 
+EVAL_VERSION = "2"        # bump when questions or the input format change; the check re-runs on deploy
 THRESHOLD = 0.8          # an explanation passes at 0.8 or above
 GATE_MEAN = 0.85         # Gate 1 bar: mean score across the sample
 GATE_PASS_RATE = 0.90    # Gate 1 bar: share of explanations that pass
@@ -81,7 +82,8 @@ def config() -> dict:
             "gate": {"mean_score": GATE_MEAN, "pass_rate": GATE_PASS_RATE},
             "need": NEED, "benefit": BENEFIT, "how_jev_helps": HOW_JEV_HELPS,
             "claim_questions": _qrows(CLAIM_QUESTIONS), "healing_questions": _qrows(HEALING_QUESTIONS),
-            "configured": configured(),
+            "configured": configured(), "eval_version": EVAL_VERSION,
+            "input_format": "Readable records with every rate written as a percentage, the same text the writer saw.",
             "runs": "Offline on a sample: weekly from the nightly timer, or on demand by an admin. Never on the request path."}
 
 
@@ -110,9 +112,9 @@ def claim_input(score_row: dict) -> str:
 
 
 def healing_input(p: dict) -> str:
-    return json.dumps({"rationale": p.get("rationale"), "healing": p.get("healing"),
-                       "backtest_before": p.get("backtest_before"), "backtest_after": p.get("backtest_after")},
-                      default=str)
+    """Same readable record the writer saw, rates already as percentages."""
+    from .llm import proposal_record
+    return proposal_record(p)
 
 
 def _measure(metric, inp: str, out: str) -> dict:
@@ -152,7 +154,7 @@ def run(score_rows: list[dict], proposal_rows: list[dict], n_claims: int = 30, s
     for it in items:
         by_source.setdefault(it["source"], []).append(it)
     overall = summ(items)
-    return {"status": "done", "ran_at": datetime.now(timezone.utc).isoformat(),
+    return {"status": "done", "ran_at": datetime.now(timezone.utc).isoformat(), "eval_version": EVAL_VERSION,
             "overall": overall,
             "gate_pass": bool(overall and overall["mean_score"] >= GATE_MEAN and overall["pass_rate"] >= GATE_PASS_RATE),
             "by_type": {t: summ([i for i in items if i["type"] == t]) for t in ("claim", "self_healing")},

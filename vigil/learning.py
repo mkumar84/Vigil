@@ -456,6 +456,7 @@ def nightly_run(pack: RulePack, labelled: list[Example], golden_dev: list[Exampl
             "referrals_change_pct": rel(bt.referrals, base.referrals),
             "dev_decoy_rate_points": pts(bt_dev.decoy_rate, base_dev.decoy_rate),
             "dev_recall_points": pts(bt_dev.recall, base_dev.recall),
+            "prevalence_estimate": round(prevalence, 4) if prevalence is not None else None,
         }
         guardrails = [
             {"check": "No protected fields in the rule", "passed": True},
