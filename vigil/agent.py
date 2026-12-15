@@ -33,6 +33,10 @@ V1 = Path(__file__).resolve().parent.parent / "rulepacks" / "v1.yaml"
 HUMAN_FROM_DAY = int(os.environ.get("VIGIL_HUMAN_FROM_DAY", "62"))
 
 
+# Bumped when a code change alters replay results, so the server rebuilds once on deploy.
+REPLAY_VERSION = 2   # 2: learning loop made independent of Python's hash order
+
+
 def data_version(data: Path = DATA) -> int:
     m = data / "meta.json"
     return int(json.loads(m.read_text()).get("version", 1)) if m.exists() else 1
@@ -595,7 +599,8 @@ class Agent:
             conn.execute(insert(kv).values(key="replay_ops", value=res["ops"]))
             conn.execute(insert(kv).values(key="replay_summary", value=json.loads(json.dumps(
                 {**full["summary"], "stored_history_live_pack": res["summary"]["final_pack_version"],
-                 "human_from_day": HUMAN_FROM_DAY, "data_version": data_version(data)}, default=str))))
+                 "human_from_day": HUMAN_FROM_DAY, "data_version": data_version(data),
+                 "replay_version": REPLAY_VERSION}, default=str))))
         from .evals import compute_gates
         gates = json.loads(json.dumps(compute_gates(data, full), default=str))
         gates["note"] = ("Gates use the full 90-day replay in which a simulated analyst decides every proposal. "

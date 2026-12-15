@@ -312,3 +312,15 @@ def test_v1_data_is_unchanged_by_v2_options():
     from vigil.generator import World
     a, b = World(7), World(7, hard=0.0)
     assert [c.name for c in a.clinics] == [c.name for c in b.clinics] and a.fraud_clinic2 is None
+
+
+def test_learning_does_not_depend_on_hash_order():
+    import subprocess, sys, os
+    code = ("import sys; sys.path.insert(0, '.');"
+            "from pathlib import Path; from vigil.simulator import load; from vigil.learning import FAMILIES;"
+            "print(sorted(FAMILIES))")
+    outs = {subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                           env={**os.environ, "PYTHONHASHSEED": s}).stdout for s in ("1", "2")}
+    assert len(outs) == 1
+    src = open("vigil/learning.py").read()
+    assert "for f2 in sorted(seconds - {feat})" in src

@@ -315,7 +315,7 @@ def draft_changes(pack: RulePack, labelled: list[Example]) -> list[dict]:
                         best.append((len(pos1), -len(neg1), 1, c1, None))
                         continue
                     seconds = set(FAMILIES.get(FEATURE_FAMILY.get(feat, ""), [])) | {"severe_restrictions", "evidence_support"}
-                    for f2 in seconds - {feat}:
+                    for f2 in sorted(seconds - {feat}):   # sorted: results must not depend on hash order
                         for t2 in all_vals[f2]:
                             for op2 in (">=", "<="):
                                 c2 = {"feature": f2, "op": op2, "value": t2}
